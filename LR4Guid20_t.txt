@@ -1,0 +1,224 @@
+Это точно тот же файл (одинаковый MD5-хеш) — просто повторно загруженная ЛР4, без изменений. Текст и варианты данных те же, что я уже разобрал. Пишу финальный гайд по ЛР4 с упором на автоматизацию, учитывая всё, что подтвердилось по факту (Router = 192.168.28.252, сеть 192.168.28.0/24).
+
+# Лабораторная работа №4: сканирование сети (nmap/tcpdump/Wireshark) — финальная версия, tsymbalov
+
+## 0. Топология (подтверждённые адреса)
+
+| ВМ | IP на NatNetwork_Tsymbalov | Роль |
+|---|---|---|
+| Tsymbalov Router | **192.168.28.252** | шлюз, DHCP-сервер, NAT (настроен в ПЗ1) |
+| Tsymbalov PC (Ubuntu-PC) | DHCP из пула 192.168.28.10–20 | источник сканирования |
+| Tsymbalov HTTP-server Nginx | **192.168.28.250** | цель сканирования (настроен в ПЗ2/ПЗ3) |
+| Tsymbalov Apache | 192.168.28.100 | опциональная вторая цель |
+
+Весь скрипт ниже параметризован переменными вверху — если реальный IP Nginx или сети другой, достаточно поменять 2-3 строки.
+
+---
+
+## 1. Подготовка ВМ (п.1 задания)
+
+### GUI (один раз)
+1. VirtualBox → **Tsymbalov Router** → Настроить → Сеть → Адаптер 2 (NatNetwork) → **Дополнительно → Неразборчивый режим → Разрешить всё**. Обязательно — иначе Router не увидит чужой трафик между PC и Nginx на виртуальном коммутаторе NatNetwork.
+2. Проверь, что «Tsymbalov PC» (бывш. Ubuntu-PC) и «Tsymbalov HTTP-server Nginx» имеют адаптер = **Сеть NAT** → `NatNetwork_Tsymbalov`.
+3. Запусти все три ВМ.
+
+### На Router — promisc + tcpdump + SSH (уже частично сделано в ПЗ1, скрипт идемпотентен)
+```bash
+sudo su
+ip -br link                         # найди имя NatNetwork-интерфейса (обычно enp0s8)
+ifconfig enp0s8 promisc
+apt update && apt install -y tcpdump openssh-server
+systemctl enable --now ssh
+```
+
+### На PC — переименование, пользователь, проверка DHCP от Router
+```bash
+sudo su
+hostnamectl set-hostname TsymbalovPC
+id tsymbalov &>/dev/null || { adduser --disabled-password --gecos "" tsymbalov; usermod -aG sudo tsymbalov; }
+ip -br a   # должен быть адрес из 192.168.28.10–20, шлюз 192.168.28.252
+```
+
+### SSH с хоста на PC через Router
+Если у Router есть форвард-порт на первом (NAT) адаптере VirtualBox — используй его как прыжок:
+```powershell
+ssh -J tw@127.0.0.1:<ROUTER_FORWARD_PORT> tsymbalov@192.168.28.<PC_IP>
+```
+Если проброса нет — зайди напрямую в консоль ВМ PC через VirtualBox (Показать) и работай оттуда, это не мешает дальнейшей автоматизации.
+
+### Установка nmap 7.97 на PC из исходников (в репозиториях Ubuntu версия старее)
+```bash
+#!/bin/bash
+# nmap797_install.sh — от root на Tsymbalov PC
+set -e
+apt update
+apt install -y build-essential libssl-dev libpcap-dev libssh2-1-dev \
+                liblua5.3-dev libpcre3-dev wget
+cd /usr/src
+wget https://nmap.org/dist/nmap-7.97.tar.bz2
+tar -xjf nmap-7.97.tar.bz2
+cd nmap-7.97
+./configure
+make -j"$(nproc)"
+make install
+nmap --version | head -1
+```
+
+### Запуск Nginx-сервера
+```bash
+# на Tsymbalov HTTP-server Nginx
+systemctl is-active nginx
+```
+
+---
+
+## 2. Единый скрипт автоматизации всех пунктов 2–8
+
+Запускается на **Tsymbalov PC**. Сам стартует/останавливает `tcpdump` на Router по SSH на каждом этапе, гоняет нужные виды сканирования nmap, фиксирует время T1/T2/T4, и собирает всё в `/root/lab4_results`.
+
+```bash
+#!/bin/bash
+# lab4_run.sh — запускать от root на Tsymbalov PC
+set -e
+SURNAME="Tsymbalov"
+NET="192.168.28.0/24"
+ROUTER_IP="192.168.28.252"
+ROUTER_SSH_USER="tw"            # пользователь, под которым заходишь на Router
+NGINX_IP="192.168.28.250"       # цель сканирования — подставь реальный, если другой
+ROUTER_IF="enp0s8"              # интерфейс Router в NatNetwork
+OUT="/root/lab4_results"
+mkdir -p "$OUT"
+
+cap_start() { # cap_start <имя>
+  local f="$1"
+  ssh -o StrictHostKeyChecking=no "$ROUTER_SSH_USER@$ROUTER_IP" \
+    "nohup tcpdump -i $ROUTER_IF -w /tmp/${f}.pcap >/tmp/${f}.log 2>&1 & echo \$! > /tmp/${f}.pid"
+  sleep 1
+}
+cap_stop() { # cap_stop <имя>
+  local f="$1"
+  ssh "$ROUTER_SSH_USER@$ROUTER_IP" "kill \$(cat /tmp/${f}.pid) 2>/dev/null; sleep 1; true"
+}
+
+echo "=== Проверка доступности цели ==="
+ping -c1 -W2 "$NGINX_IP" >/dev/null && echo "Nginx $NGINX_IP доступен" || echo "ВНИМАНИЕ: $NGINX_IP не отвечает на ping, продолжаю всё равно (сканы это переживут)"
+
+echo "=== 2. Сканирование всей сети с перехватом трафика ==="
+cap_start "${SURNAME}-NMAP-scan"
+nmap -sS -O --osscan-guess -sV -n "$NET" -oN "$OUT/${SURNAME}-NMAP-scan.txt"
+cap_stop "${SURNAME}-NMAP-scan"
+
+echo "=== 3. Vanilla сканирование ($NGINX_IP) ==="
+cap_start "${SURNAME}-Vanilla-scan"
+nmap -sT "$NGINX_IP" --disable-arp-ping -n -oN "$OUT/${SURNAME}-Vanilla-scan.txt"
+cap_stop "${SURNAME}-Vanilla-scan"
+
+echo "=== 4. XMAS сканирование ($NGINX_IP) ==="
+cap_start "${SURNAME}-XMAS-scan"
+nmap -sX "$NGINX_IP" --disable-arp-ping -n -oN "$OUT/${SURNAME}-XMAS-scan.txt"
+cap_stop "${SURNAME}-XMAS-scan"
+
+echo "=== 4(bis). NULL сканирование ($NGINX_IP) ==="
+cap_start "${SURNAME}-Null-scan"
+nmap -sN "$NGINX_IP" --disable-arp-ping -n -oN "$OUT/${SURNAME}-Null-scan.txt"
+cap_stop "${SURNAME}-Null-scan"
+
+echo "=== 5. Определение ОС и версий служб ($NGINX_IP) ==="
+nmap -O --osscan-guess -n "$NGINX_IP" -oN "$OUT/${SURNAME}-OS-detect.txt"
+nmap -sV -n "$NGINX_IP" -oN "$OUT/${SURNAME}-SV-detect.txt"
+
+echo "=== 6. TCP SYN сканирование T1/T2/T4 (со временем выполнения) ==="
+cap_start "${SURNAME}-T1T2T4-scan"
+{
+  for T in T1 T2 T4; do
+    echo "--- уровень $T ---"
+    /usr/bin/time -f "Время выполнения: %e сек" nmap -sS -"$T" "$NGINX_IP" --disable-arp-ping -n 2>&1
+  done
+} | tee "$OUT/${SURNAME}-T1T2T4-scan.txt"
+cap_stop "${SURNAME}-T1T2T4-scan"
+
+echo "=== 7. NSE: vulners, http-enum, http-wordpress-enum, ssh-auth-methods ==="
+nmap --script vulners -sV -n "$NGINX_IP"                   -oN "$OUT/${SURNAME}-nse-vulners.txt"
+nmap --script http-enum -p 80,443 -n "$NGINX_IP"           -oN "$OUT/${SURNAME}-nse-http-enum.txt"
+nmap --script http-wordpress-enum -p 80,443 -n "$NGINX_IP" -oN "$OUT/${SURNAME}-nse-wp-enum.txt"
+nmap --script ssh-auth-methods -p 22 -n "$NGINX_IP"        -oN "$OUT/${SURNAME}-nse-ssh-auth.txt"
+
+echo "=== 8. ssh-brute со своими словарями ==="
+cat > "$OUT/us.txt" <<EOF
+tsymbalov
+root
+admin
+EOF
+cat > "$OUT/pass.txt" <<EOF
+111111
+Tsymbalov@123
+toor
+EOF
+# Tsymbalov@123 — реальный пароль пользователя tsymbalov на ВМ Nginx (из ПЗ2).
+# Если пароль другой — поправь строку выше, иначе брутфорс ничего не найдёт.
+nmap --script ssh-brute \
+     --script-args userdb="$OUT/us.txt",passdb="$OUT/pass.txt",ssh-brute.timeout=5s \
+     -p 22 -n "$NGINX_IP" -oN "$OUT/${SURNAME}-nse-ssh-brute.txt"
+
+echo
+echo "Готово. Текстовые результаты в $OUT, файлы .pcap лежат на Router в /tmp/*.pcap"
+ls -la "$OUT"
+```
+
+Установка `time` (нужна для замеров T1/T2/T4), если её нет:
+```bash
+apt install -y time
+```
+
+Запуск:
+```bash
+chmod +x lab4_run.sh
+./lab4_run.sh
+```
+
+---
+
+## 3. Забрать pcap-файлы с Router на хост (одной командой)
+
+```powershell
+$files = "Tsymbalov-NMAP-scan","Tsymbalov-Vanilla-scan","Tsymbalov-XMAS-scan","Tsymbalov-Null-scan","Tsymbalov-T1T2T4-scan"
+foreach ($f in $files) {
+  scp tw@192.168.28.252:/tmp/$f.pcap "C:\Users\user\Desktop\lab4_pcap\"
+}
+```
+Если у хоста нет прямого сетевого доступа к `192.168.28.252` (например, он изолирован в NatNetwork), сначала скопируй файлы через `scp` между ВМ Router и ВМ PC (обе в одной сети), либо воспользуйся «Общими папками» VirtualBox на любой из уже доступных с хоста ВМ (Apache/Nginx, если у них есть Host-Only адаптер).
+
+---
+
+## 4. Фильтры Wireshark для отчёта
+
+| Задача методички | Фильтр |
+|---|---|
+| ARP, которым обнаружен MAC Nginx (п.2.3.1) | `arp.src.proto_ipv4 == 192.168.28.250` |
+| TCP, открытые порты при полном скане (п.2.3.2) | `tcp.flags.syn==1 && tcp.flags.ack==1 && ip.src==192.168.28.250` |
+| Закрытые порты, для сравнения | `tcp.flags.reset==1 && ip.src==192.168.28.250` |
+| Vanilla открыт/закрыт (п.3.4) | то же самое: SYN/ACK = открыт, RST/ACK = закрыт, `ip.src==192.168.28.250` |
+| XMAS: запросы с флагами FIN+PSH+URG | `ip.dst==192.168.28.250 && tcp.flags.fin==1 && tcp.flags.push==1 && tcp.flags.urg==1` |
+| XMAS: закрытые (ответ RST) | `ip.src==192.168.28.250 && tcp.flags.reset==1` — остальные порты (без ответа) считаются открытыми |
+| NULL: запросы без флагов | `ip.dst==192.168.28.250 && tcp.flags==0x000` |
+| NULL: закрытые (ответ RST/ACK) | `ip.src==192.168.28.250 && tcp.flags.reset==1 && tcp.flags.ack==1` |
+| Сравнение времени T1/T2/T4 | бери секунды напрямую из вывода `time` в файле `${SURNAME}-T1T2T4-scan.txt` — не нужно вычислять в Wireshark, уже есть точные цифры |
+
+Чтобы видеть только трафик между PC и Nginx (без шума от других ВМ в этой же сети):
+```
+ip.addr == <PC_IP> && ip.addr == 192.168.28.250
+```
+
+---
+
+## 5. Итоговая сводка переменных для подстановки
+
+| Переменная в скриптах | Значение | Проверь у себя |
+|---|---|---|
+| `NET` | 192.168.28.0/24 | подтверждено |
+| `ROUTER_IP` | 192.168.28.252 | подтверждено |
+| `ROUTER_IF` | enp0s8 | проверь `ip -br link` на Router |
+| `NGINX_IP` | 192.168.28.250 | из ПЗ2, подставь реальный если другой |
+| пароль в `pass.txt` для п.8 | Tsymbalov@123 | подставь настоящий пароль пользователя на Nginx-ВМ |
+
+Если какой-то шаг упадёт с ошибкой (не находится интерфейс, SSH не проходит, nmap ругается на права) — кидай текст ошибки, разберём точечно.

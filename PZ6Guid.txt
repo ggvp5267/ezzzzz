@@ -1,0 +1,333 @@
+Has a text layer, 16 pages. Let me extract the full text.
+
+# Гайд по выполнению ПЗ №6 — IDS/IPS Suricata на pfSense
+
+Важное отличие этой работы от предыдущих: здесь почти всё делается **через веб-интерфейс pfSense**, а не bash-скриптами на Linux. pfSense — это отдельный firewall-дистрибутив (FreeBSD), управление происходит через веб-GUI, и у него нет такого же SSH-скриптуемого workflow, как у Ubuntu. Автоматизировать через скрипт тут нечего — буду подробно расписывать, куда именно кликать. Там, где возможна экономия действий (резервное копирование, автоматическое сохранение настроек), укажу отдельно.
+
+Данные: шифр 005 → третья цифра **5**, фамилия **Krivonosov**.
+
+| Объект | Имя |
+|---|---|
+| ВМ firewall | `Krivonosov pfSense` |
+| ВМ атакующая/клиент | `Krivonosov Ubuntu` |
+| Список внутренней сети | `Krivonosov_InsideNet` |
+| Список внешней сети | `Krivonosov_OutsideNet` |
+
+**Про персистентность**: в pfSense **все настройки, сделанные через веб-интерфейс, автоматически сохраняются в `/cfg/config.xml` и переживают перезагрузку** — отдельно "сохранять" или "включать автозапуск" не нужно, в отличие от Linux-сервисов. Единственное, что требует отдельного шага — явное создание резервной копии (п.6 задания), это делается в конце и отдельным действием.
+
+---
+
+## Шаг 1. Запуск ВМ (GUI)
+
+1. VirtualBox → выдели `Krivonosov pfSense` → **Start**.
+2. Дождись загрузки (pfSense покажет консольное меню с IP-адресами WAN/LAN).
+3. Открой браузер на хосте → зайди на LAN-адрес pfSense (обычно показан в консоли, вида `https://192.168.1.1`) → залогинься (по умолчанию `admin` / пароль, заданный при установке).
+
+---
+
+## Шаг 2. Обновление системы перед установкой пакета
+
+1. Слева в меню: **System → Update → System Update**.
+2. Проверь, что обновление доступно/не требуется. Если есть доступное обновление — нажми **Confirm** → дождись перезагрузки.
+3. Если WAN недоступен — проверь:
+   - **System → Routing → Gateways** — шлюз по умолчанию должен быть отмечен (зелёная галка/Default).
+   - **System → General Setup** — поле **DNS Server Settings** должно содержать рабочий DNS (например `8.8.8.8`).
+
+---
+
+## Шаг 3. Установка пакета Suricata
+
+1. **System → Package Manager → Available Packages**.
+2. В строке поиска введи `suricata` → нажми **Search**.
+3. Напротив пакета **suricata** нажми **+ Install** → подтверди **Confirm**.
+4. Дождись надписи **Package installed successfully**.
+5. Проверь установку: **System → Package Manager → Installed Packages** — `suricata` должен быть в списке с номером версии.
+
+---
+
+## Шаг 4. Глобальная конфигурация Suricata
+
+Перейди: **Services → Suricata → Global Settings**.
+
+Отметь галками:
+- ☑ **Install ETOpen Emerging Threats rules**
+- ☑ **Install Snort rules** (понадобится **Snort Rules Filename** и **Snort Oinkmaster Code** — зарегистрируйся на snort.org, получи код в личном кабинете, вставь)
+- ☑ **Install Snort GPLv2 Community rules**
+- ☑ **Install Feodo Tracker Botnet C2 IP rules**
+- ☑ **Install ABUSE.ch SSL Blacklist rules**
+
+Ниже настрой:
+- **Update Interval** — оставь значение по умолчанию (например, `1 DAY`).
+- **Update Start Time** — любое удобное время, например `03:00`.
+- ☑ **Live Rule Swap on Update** — включи, чтобы правила применялись без ручного перезапуска.
+
+Нажми **Save**.
+
+Сделай скриншот этой страницы — для отчёта (п.2.1, аналог рис. 6.4).
+
+---
+
+## Шаг 5. Создание списков сетей (Pass Lists)
+
+Перейди: **Services → Suricata → Pass List** → **Add**.
+
+### Список 1 — `Krivonosov_InsideNet`
+- **Pass List Name**: `Krivonosov_InsideNet`
+- **Description**: `Internal LAN addresses for Krivonosov`
+- В секции **Entries to pass** добавь IP-адрес/подсеть твоей LAN-сети (например `192.168.1.0/24` — подставь свою фактическую LAN-подсеть pfSense).
+- **Save**.
+
+### Список 2 — `Krivonosov_OutsideNet`
+- **Add** ещё раз.
+- **Pass List Name**: `Krivonosov_OutsideNet`
+- **Description**: `External/WAN addresses for Krivonosov`
+- В **Entries to pass** добавь диапазон/подсеть внешней сети (та, к которой подключён WAN-интерфейс pfSense, например `192.168.0.0/24` — подставь реальную).
+- **Save**.
+
+Скриншот страницы со списками — в отчёт (аналог рис. 6.6).
+
+---
+
+## Шаг 6. Подключение Suricata к интерфейсам WAN и LAN
+
+Перейди: **Services → Suricata → Interfaces** → кнопка **+ Add**.
+
+### Настройка WAN
+1. В выпадающем списке **Interface** выбери `WAN`.
+2. **General Settings** и **Logging Settings**, **EVE Output Settings** — оставь значения по умолчанию.
+3. Перейди на вкладку **Alert and Block Settings**:
+   - ☑ **Block Offenders** — включить.
+   - **Block Offenders — Mode**: выбери `Inline Mode` (рекомендуется, если сетевая карта это поддерживает) или `Legacy Mode`, если возникают проблемы.
+   - **IP Pass List**: выбери `Krivonosov_OutsideNet`.
+   - Настрой: **Which IP address to Block** → `BOTH` (блокировать и источник, и назначение), ☑ **Kill States**.
+4. Перейди на вкладку **App Parsers / Networks Suricata Should Inspect and Protect**:
+   - **Home Net**: оставь/укажи `Krivonosov_InsideNet` (или подставь список с реальными внутренними диапазонами).
+   - **External Net**: оставь `!$HOME_NET` (означает "всё, кроме Home Net") — так по умолчанию.
+5. Нажми **Save**, затем кнопку **Start** (▶) для запуска Suricata на WAN в списке интерфейсов.
+
+### Настройка LAN
+1. Снова **+ Add**, выбери `LAN`.
+2. Аналогично п.3 выше, но на вкладке **Alert and Block Settings**:
+   - **IP Pass List**: выставь **none** (как указано в методичке для LAN).
+3. На вкладке **Networks Suricata Should Inspect and Protect**:
+   - **Home Net**: `Krivonosov_InsideNet`.
+   - **External Net**: `Krivonosov_InsideNet` (тоже внутренняя сеть — чтобы отслеживать трафик внутри LAN).
+4. **Save** → **Start**.
+
+Скриншоты обеих страниц настроек — в отчёт (аналог рис. 6.5, 6.7).
+
+---
+
+## Шаг 7. Отключение аппаратных offload-функций
+
+Перейди: **System → Advanced → Networking**.
+
+Отметь галками:
+- ☑ **Disable hardware checksum offload**
+- ☑ **Disable hardware TCP segmentation offload**
+- ☑ **Disable hardware large receive offload**
+
+**Save**. Внизу страницы появится предупреждение, что изменения вступят в силу после перезагрузки — перезагрузи pfSense: **Diagnostics → Reboot** → **Reboot System**.
+
+---
+
+## Шаг 8. Активация категорий правил
+
+Перейди: **Services → Suricata → Interface Settings → [WAN] → Categories** (выбор интерфейса — вкладка сверху).
+
+1. ☑ **Auto-enable rules required for checked flowbits**.
+2. Если используешь предустановленные политики Snort IPS — отметь **Use rules from one of three pre-defined Snort IPS policies**, выбери:
+   - **IPS Policy Selection**: `Balanced` (рекомендуемый базовый уровень).
+   - **IPS Policy Mode**: `Alert` (на этапе тестирования — только предупреждения, не блокировка).
+3. Прокрути вниз до списка категорий правил, найди `emerging-scan.rules` → отметь галку включения.
+4. **Save**.
+
+Повтори то же самое для интерфейса **LAN** на вкладке **Interface Settings → [LAN] → Categories**.
+
+---
+
+## Шаг 9. Обновление наборов правил
+
+Перейди: **Services → Suricata → Updates** → кнопка **Update Rules**.
+
+Дождись завершения (прогресс-бар, затем лог обновления). Скриншот — в отчёт (аналог рис. 6.10).
+
+---
+
+## Шаг 10. Активация всех правил из `emerging-scan.rules`
+
+Перейди: **Services → Suricata → Interface Settings → [LAN] → Rules**.
+
+1. В выпадающем списке **Rule Category** выбери `emerging-scan.rules`.
+2. Нажми кнопку **Enable All** (включит все правила этой категории).
+3. Проверь столбец **Action** — для правил должно стоять `Alert`. Если нет — выдели нужные и примени действие через выпадающий список внизу таблицы.
+4. **Save**.
+
+Повтори для интерфейса **WAN** (если нужно отслеживать сканирование и снаружи).
+
+Скриншот таблицы правил — в отчёт (аналог рис. 6.11).
+
+---
+
+## Шаг 11. Проверка угроз из внешней сети (WAN)
+
+### GUI-часть
+1. VirtualBox → `Krивonosov Ubuntu` → **Settings → Network → Adapter 1** → Attached to: та же сеть/сетевой режим, к которой подключён WAN pfSense (обычно отдельная внутренняя сеть VirtualBox, эмулирующая "внешний" сегмент).
+2. **Start** ВМ `Krivonosov Ubuntu`.
+3. Назначь ей IP-адрес вручную из диапазона внешней сети (или через DHCP, если на этом сегменте есть сервер — обычно нет, тогда вручную через `ip addr add` или GUI Network Settings Ubuntu).
+
+### Скрипт на `Krivonosov Ubuntu`
+```bash
+cat > scan_wan.sh << 'SCRIPT_EOF'
+#!/usr/bin/env bash
+set -e
+
+PFSENSE_WAN_IP="ПОДСТАВЬ_WAN_IP_PFSENSE"
+
+echo ">>> Установка nmap"
+sudo apt install -y nmap
+
+echo ">>> TCP SYN сканирование pfSense через WAN"
+sudo nmap -sS -p 1-1000 ${PFSENSE_WAN_IP}
+SCRIPT_EOF
+
+chmod +x scan_wan.sh
+./scan_wan.sh
+```
+
+### Проверка (GUI на pfSense)
+1. **Services → Suricata → Alerts** → выбери вкладку интерфейса `WAN` (переключатель сверху).
+2. Должны появиться предупреждения о сканировании (например `ET SCAN Nmap Scripting Engine...` или похожие) — скриншот для отчёта (аналог рис. 6.12).
+
+### Блокировка устройства-сканера
+1. На странице **Alerts** найди строку с предупреждением о сканировании.
+2. В столбце действий нажми на иконку **изменить правило** (карандаш) рядом с конкретным alert → в появившемся окне смени действие с `Alert` на `Drop` → **Save**.
+3. Повтори сканирование с `Krivonosov Ubuntu` (`./scan_wan.sh` ещё раз).
+4. Проверь **Services → Suricata → Alerts** — должно появиться новое предупреждение о блокировке (аналог рис. 6.14).
+5. Проверь **Services → Suricata → Blocked Hosts** — IP-адрес атакующей машины должен появиться в списке заблокированных (аналог рис. 6.15).
+
+Скриншоты всех трёх шагов — в отчёт.
+
+---
+
+## Шаг 12. Проверка угроз из внутренней сети (LAN)
+
+1. VirtualBox → `Krivonosov Ubuntu` → **Settings → Network → Adapter 1** → переключи на сеть, подключённую к LAN pfSense.
+2. Перезапусти ВМ, проверь получение адреса по DHCP:
+```bash
+ip a
+```
+3. Запусти то же сканирование, но уже на LAN-адрес pfSense:
+```bash
+cat > scan_lan.sh << 'SCRIPT_EOF'
+#!/usr/bin/env bash
+set -e
+PFSENSE_LAN_IP="ПОДСТАВЬ_LAN_IP_PFSENSE"
+sudo nmap -sS -p 1-1000 ${PFSENSE_LAN_IP}
+SCRIPT_EOF
+chmod +x scan_lan.sh
+./scan_lan.sh
+```
+4. Повтори проверку и блокировку аналогично шагу 11, но на вкладке интерфейса `LAN` в **Services → Suricata → Alerts**.
+
+---
+
+## Шаг 13. Пользовательские правила для DoS-атак (ICMP/UDP/SYN flood)
+
+Перейди: **Services → Suricata → Interface Settings → [LAN] → Rules**.
+
+В выпадающем списке **Rule Category** выбери `custom.rules`. В поле **Defined Custom Rules** вставь (текстом, построчно):
+
+```
+drop icmp any any -> $HOME_NET any
+    (msg:"Possible ICMP Flood DoS - Krivonosov";
+    threshold: type both, track by_dst, count 300,
+    seconds 3; classtype:attempted-dos;
+    sid:1000501; rev:1;)
+
+drop udp any any -> $HOME_NET any
+    (msg:"Possible UDP Flood DoS - Krivonosov";
+    threshold: type both, track by_dst, count 500,
+    seconds 3; classtype:attempted-dos;
+    sid:1000502; rev:1;)
+
+alert tcp any any -> $HOME_NET any
+    (msg:"Possible SYN Flood DoS - Krivonosov";
+    flags:S; threshold: type both, track by_dst, count 500,
+    seconds 3; classtype:attempted-dos;
+    sid:1000503; rev:1;)
+```
+
+> Обрати внимание: каждый `sid` должен быть уникальным и обычно для custom-правил pfSense ожидает значения **от 1000000 и выше**, чтобы не конфликтовать со стандартными наборами — отсюда `1000501`–`1000503`.
+
+Нажми **Save**, затем **Force Reload** (или перезапусти Suricata на интерфейсе кнопкой Stop/Start), чтобы применить custom-правила.
+
+Скриншот поля с правилами — в отчёт (аналог рис. 6.16).
+
+---
+
+## Шаг 14. Реализация ICMP/UDP/SYN flood с `Krivonosov Ubuntu`
+
+ВМ должна быть подключена к LAN-сегменту (как в шаге 12).
+
+```bash
+cat > run_dos_tests.sh << 'SCRIPT_EOF'
+#!/usr/bin/env bash
+set -e
+
+TARGET="ПОДСТАВЬ_LAN_IP_PFSENSE"
+
+echo ">>> Установка hping3"
+sudo apt install -y hping3
+
+echo ">>> ICMP flood (10 секунд)"
+sudo timeout 10 hping3 -1 --flood ${TARGET} || true
+sleep 3
+
+echo ">>> UDP flood (10 секунд)"
+sudo timeout 10 hping3 -2 --flood -p 80 ${TARGET} || true
+sleep 3
+
+echo ">>> SYN flood (10 секунд)"
+sudo timeout 10 hping3 --syn --flood -p 443 ${TARGET} || true
+
+echo ">>> Тесты завершены"
+SCRIPT_EOF
+
+chmod +x run_dos_tests.sh
+./run_dos_tests.sh
+```
+
+### Проверка результатов (GUI)
+1. **Services → Suricata → Alerts** (интерфейс `LAN`) — должны появиться записи `Possible ICMP Flood DoS - Krivonosov`, `Possible UDP Flood DoS - Krivonosov`, `Possible SYN Flood DoS - Krivonosov`.
+2. **Services → Suricata → Blocked Hosts** — IP `Krivonosov Ubuntu` должен появиться в списке заблокированных (для ICMP/UDP правил с действием `drop`; SYN-правило с `alert` только предупредит, но не заблокирует — это сделано намеренно по методичке, где для SYN указано "оповещения").
+
+Скриншот обеих страниц — в отчёт (аналог рис. 6.17).
+
+---
+
+## Шаг 15. Резервное копирование конфигурации pfSense
+
+Перейди: **Diagnostics → Backup & Restore**.
+
+1. Вкладка **Backup**.
+2. **Backup area**: оставь `ALL` (полная конфигурация).
+3. Нажми **Download configuration as XML** — браузер скачает файл `config-<hostname>-<дата>.xml` на хост.
+4. Сохрани этот файл — это и есть резервная копия, прикладывай путь/факт её создания к отчёту.
+
+> Эта копия сама по себе не влияет на персистентность текущих настроек (они уже сохранены в самом pfSense), она нужна только как внешний бэкап на случай восстановления системы с нуля.
+
+---
+
+## Чеклист отчёта (п.6.3 методички)
+
+1. Цель работы.
+2. Результаты конфигурации по п.2–5:
+   - Скриншоты Global Settings, списков сетей, настроек интерфейсов WAN/LAN (шаги 4–6).
+   - Скриншот отключения offload-функций и обновления правил (шаги 7, 9).
+   - Скриншоты сканирования + alerts + блокировки для WAN и LAN отдельно (шаги 11–12).
+   - Скриншот custom.rules и результатов flood-атак с блокировкой (шаги 13–14).
+3. Вывод по работе — пара предложений о том, как Suricata на pfSense в режиме Inline/Legacy обнаруживает сканирование и flood-атаки и автоматически блокирует источники угроз на уровне firewall.
+4. Ответы на контрольные вопросы 1–4 (теория из разделов 6.1.1–6.1.5 методички).
+
+Если в процессе Suricata не стартует на интерфейсе (красный индикатор вместо зелёного в списке **Services → Suricata → Interfaces**) — почти всегда причина в неверно указанном **Home Net** (не покрывает реальную подсеть) или в том, что offload-функции ещё не отключены/не применены после перезагрузки (шаг 7) — проверь это в первую очередь.

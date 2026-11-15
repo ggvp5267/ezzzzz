@@ -1,0 +1,351 @@
+# Лабораторная работа №3: WAF TheWall (шифр 835, tsymbalov)
+
+## 0. Исходные данные под твой шифр
+
+| Параметр | Значение |
+|---|---|
+| Первая цифра 0, NatNetwork | **192.168.28.0/24** (сеть `NatNetwork_Tsymbalov`) |
+| Вторая цифра 0, Host-Only | **192.168.213.0/24** (хост = 192.168.213.1) |
+| Apache VM | enp0s3 → **192.168.28.100**, enp0s8 → **192.168.213.100** |
+| TheWall VM | WAN enp0s3 → **192.168.28.252**, LAN/Mgmt enp0s8 → **192.168.213.252** |
+| Шлюз TheWall | **192.168.28.1** (первый IP сети NatNetwork, как в методичке) |
+| Домен | **tsymbalov.bu** |
+| Политика | **TsymbalovJuiceShop** |
+| Панель TheWall | https://192.168.213.252:8443 (admin / admin-waf) |
+
+Что реально автоматизируется:
+- **Скрипт на Apache VM:** статические IP (переживают перезагрузку), автозапуск сервисов, проверки.
+- **PowerShell-скрипт на хосте:** DHCP выключить, адаптеры, создание VM TheWall, запись в hosts.
+- **Только вручную:** мастер установки TheWall (текстовое меню) и всё в веб-интерфейсе TheWall. Я не знаю документированного API у этого продукта и выдумывать его не буду, поэтому там пошаговые клики.
+
+---
+
+## 1. Проверка сетей VirtualBox (п. 1.1–1.2 задания)
+
+### Вариант А: скриптом на хосте (PowerShell от администратора)
+
+Сначала узнай имя host-only адаптера из лабы 1:
+```powershell
+& "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe" list hostonlyifs
+```
+Скопируй поле `Name:` (например `VirtualBox Host-Only Ethernet Adapter #2`) в переменную `$HO` ниже.
+
+Сохрани как `lab3_host.ps1` и запусти. **Выключи ВМ Apache перед запуском.**
+
+```powershell
+# lab3_host.ps1 - запускать в PowerShell от имени администратора
+$VBM   = "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe"
+$HO    = "VirtualBox Host-Only Ethernet Adapter #2"   # <-- имя из list hostonlyifs
+$NAT   = "NatNetwork_Tsymbalov"
+$APACHE= "Tsymbalov Apache"                           # имя ВМ из лабы 1/2
+$TW    = "Tsymbalov_TheWall"
+$ISO   = "C:\Users\user\Desktop\Папка\OS\thewall_release-1.7.0.iso"  # <-- путь к ISO
+$TWIP  = "192.168.213.252"
+$DOMAIN= "tsymbalov.bu"
+
+# 1. Host-Only: IP хоста и выключить DHCP
+& $VBM hostonlyif ipconfig "$HO" --ip 192.168.213.1 --netmask 255.255.255.0
+& $VBM dhcpserver modify --ifname "$HO" --disable
+
+# 2. NatNetwork: выключить DHCP
+& $VBM natnetwork modify --netname $NAT --dhcp off
+
+# 3. Адаптеры Apache: 1 = NatNetwork, 2 = Host-Only (ВМ должна быть выключена)
+& $VBM modifyvm $APACHE --nic1 natnetwork --nat-network1 $NAT `
+                        --nic2 hostonly   --hostonlyadapter2 "$HO"
+
+# 4. Создание ВМ TheWall (если ещё нет)
+if (-not (& $VBM list vms | Select-String "`"$TW`"")) {
+  & $VBM createvm --name $TW --ostype Debian11_64 --register
+  & $VBM modifyvm $TW --memory 8192 --cpus 4 --boot1 dvd --boot2 disk `
+        --nic1 natnetwork --nat-network1 $NAT `
+        --nic2 hostonly   --hostonlyadapter2 "$HO"
+  $dir = (& $VBM showvminfo $TW --machinereadable | Select-String '^CfgFile="(.*)"').Matches[0].Groups[1].Value
+  $vdi = Join-Path (Split-Path $dir) "$TW.vdi"
+  & $VBM createmedium disk --filename $vdi --size 30720
+  & $VBM storagectl $TW --name SATA --add sata --controller IntelAhci
+  & $VBM storageattach $TW --storagectl SATA --port 0 --device 0 --type hdd --medium $vdi
+  & $VBM storagectl $TW --name IDE --add ide
+  & $VBM storageattach $TW --storagectl IDE --port 0 --device 0 --type dvddrive --medium $ISO
+}
+
+# 5. hosts (идемпотентно)
+$hosts = "C:\Windows\System32\drivers\etc\hosts"
+if (-not (Select-String -Path $hosts -Pattern $DOMAIN -Quiet)) {
+  Add-Content $hosts "`n$TWIP $DOMAIN"
+}
+ipconfig /flushdns | Out-Null
+Write-Host "Готово. Проверь: VBoxManage list natnets / list hostonlyifs"
+```
+
+Если какая-то команда ругается на синтаксис (зависит от версии VirtualBox, особенно 7.1+, где host-only сети переделали), сделай этот шаг через GUI (вариант Б). Остальное скрипт выполнит.
+
+### Вариант Б: через GUI
+1. Открой VirtualBox → меню **Файл → Инструменты → Менеджер сетей** (Network Manager).
+2. Вкладка **Виртуальные сети** → выбери свой адаптер Host-Only → внизу вкладка **Адаптер**:
+   - «Настроить адаптер вручную», IPv4 = `192.168.213.1`, маска `255.255.255.0` → **Применить**.
+   - Вкладка **DHCP сервер** → сними галку «Включить сервер» → **Применить**.
+3. Вкладка **Сети NAT** → выбери `NatNetwork_Tsymbalov` → **Свойства**:
+   - IPv4 префикс `192.168.28.0/24`.
+   - Сними галку **Включить DHCP** → **Применить**.
+4. Выключи ВМ «Tsymbalov Apache» → правый клик → **Настроить → Сеть**:
+   - **Адаптер 1**: «Включить сетевой адаптер», Тип подключения **Сеть NAT**, имя `NatNetwork_Tsymbalov`.
+   - **Адаптер 2**: «Включить сетевой адаптер», Тип подключения **Виртуальный адаптер хоста**, имя твоего Host-Only адаптера.
+   - **OK**.
+
+---
+
+## 2. Apache VM: смена IP на .100 и проверка сервисов (п. 1.5)
+
+Запусти ВМ «Tsymbalov Apache», зайди в консоль, выполни `sudo su`, создай файл `nano lab3_apache.sh`, вставь, сохрани и запусти `bash lab3_apache.sh`.
+
+```bash
+#!/bin/bash
+# lab3_apache.sh - запуск от root
+set -e
+IF_NAT="enp0s3"; IP_NAT="192.168.28.100/24"; GW_NAT="192.168.28.1"
+IF_HO="enp0s8";  IP_HO="192.168.213.100/24"
+
+[ "$EUID" -eq 0 ] || { echo "Нужен root (sudo su)"; exit 1; }
+for i in $IF_NAT $IF_HO; do
+  ip link show "$i" >/dev/null 2>&1 || { echo "Нет интерфейса $i. Смотри: ip -br link"; exit 1; }
+done
+
+# --- постоянная статическая конфигурация (переживает перезагрузку) ---
+mkdir -p /root/netplan-backup
+for f in /etc/netplan/*.yaml; do [ -e "$f" ] && mv "$f" /root/netplan-backup/; done
+# чтобы cloud-init не перезаписал сеть после ребута:
+echo 'network: {config: disabled}' > /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg
+
+cat > /etc/netplan/50-cloud-init.yaml <<EOF
+#This network config was written by Tsymbalov for NatNetwork_Tsymbalov
+network:
+  version: 2
+  ethernets:
+    $IF_NAT:
+      dhcp4: false
+      addresses: [$IP_NAT]
+      routes:
+        - to: default
+          via: $GW_NAT
+      nameservers:
+        addresses: [8.8.8.8, 185.11.79.5]
+    $IF_HO:
+      dhcp4: false
+      addresses: [$IP_HO]
+EOF
+chmod 600 /etc/netplan/50-cloud-init.yaml
+netplan generate
+netplan apply
+
+# --- автозапуск сервисов (переживают ребут) ---
+for s in apache2 webgoat.service juice-shop.service; do
+  systemctl enable "$s" 2>/dev/null || echo "ВНИМАНИЕ: нет сервиса $s (проверь лабу 2)"
+  systemctl restart "$s" || true
+done
+apache2ctl configtest
+
+echo "Жду запуска Juice Shop (порт 3000)..."
+for i in $(seq 1 60); do ss -tln | grep -q ':3000 ' && break; sleep 2; done
+
+echo; echo "=== IP ==="; ip -br a
+echo; echo "=== Порты ==="; ss -tlnp | grep -E ':(80|3000|8080) ' || true
+echo; echo "=== HTTP-проверки ==="
+curl -sI http://127.0.0.1/            | head -1
+curl -sI http://127.0.0.1/WebGoat/login | head -1
+echo; echo "=== Статусы ==="
+systemctl is-active apache2 webgoat.service juice-shop.service
+```
+
+Проверь с хоста: `ping 192.168.213.100` и в браузере `http://192.168.213.100/` (должен открыться Juice Shop). Выключи ВМ с Apache после проверки или оставь включённой, она нужна позже.
+
+Если у ВМ Ubuntu в лабе 1 был проброс SSH-порта на старый IP, поправь «Гостевой IP» в правиле. К Apache VM это не относится.
+
+---
+
+## 3. Установка TheWall (п. 2–3)
+
+### 3.1 Создание ВМ
+Если запускал скрипт из п. 1, ВМ **Tsymbalov_TheWall** уже создана (8192 МБ, 4 CPU, диск 30 ГБ, адаптер 1 NatNetwork, адаптер 2 Host-Only, ISO подключён).
+
+Через GUI это делается так:
+1. **Машина → Создать**. Имя `Tsymbalov_TheWall`, Образ ISO = `thewall_release-1.7.0.iso`, Тип **Linux**, Версия **Debian 11 Bullseye (64-bit)**. Поставь галку «Пропустить автоматическую установку» → **Далее**.
+2. Оборудование: память **8192 МБ**, процессоры **4** → **Далее**.
+3. Жёсткий диск: «Создать новый виртуальный жёсткий диск», **30 ГБ** → **Далее → Готово**.
+4. Правый клик по ВМ → **Настроить → Сеть**:
+   - Адаптер 1: Сеть NAT → `NatNetwork_Tsymbalov`.
+   - Адаптер 2: Виртуальный адаптер хоста → твой Host-Only.
+5. **OK**.
+
+### 3.2 Установка
+1. Запусти ВМ. В меню выбери **Install TheWall in Testing environment (low system requirements)**.
+2. На вопрос `Do you want to install TheWall with the removal of all data? [y/n]?` введи `y`.
+3. Дождись `TheWall initial install is finished`.
+4. Извлеки диск, это важно для сохранности: в окне ВМ **Устройства → Оптические диски → Изъять диск из виртуального привода** (если спросит про принудительное извлечение, соглашайся). То же скриптом на хосте:
+   ```powershell
+   & "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe" storageattach Tsymbalov_TheWall --storagectl IDE --port 0 --device 0 --type dvddrive --medium emptydrive
+   ```
+5. Перезагрузи ВМ: **Машина → Перезапустить**.
+6. Логин `tw`, пароль `twpass`.
+
+### 3.3 Мастер первоначальной настройки (вводи в таком порядке)
+
+| Вопрос мастера | Ответ |
+|---|---|
+| Режим работы | **Gateway** |
+| WAN интерфейс | **enp0s3** |
+| WAN IP | **192.168.28.252** (префикс /24) |
+| WAN DNS | **185.11.79.5** |
+| LAN интерфейс | **enp0s8** |
+| LAN IP | **192.168.213.252** (префикс /24) |
+| LAN DNS | **185.11.79.5** |
+| Шлюз по умолчанию | **192.168.28.1** |
+| SIEM server? | **No** |
+| Zabbix server? | **No** |
+| Management network interface | **enp0s8** |
+| Use LAN interface as management? | **Yes** |
+| Доменное имя (FQDN) | **tsymbalov.bu** |
+| Часовой пояс | **Europe/Minsk** |
+
+На экране **Entered settings** сделай скриншот для отчёта. Там должно быть: Management IP `192.168.213.252`, HomeNet `192.168.213.0/24`, FQDN `tsymbalov.bu`, Default gateway `192.168.28.1`, LAN `enp0s8 192.168.213.252/24`, WAN `enp0s3 192.168.28.252/24`. Потом выбери **Yes**.
+
+После применения настроек **сделай снимок ВМ**: **Машина → Сделать снимок → «TheWall installed»**. Это твоя точка отката, и всё дальнейшее сохраняется на диске ВМ.
+
+### 3.4 Вход в панель
+На хосте в браузере открой `https://192.168.213.252:8443`. Подтверди предупреждение о сертификате («Дополнительно → Продолжить»). Логин `admin`, пароль `admin-waf`.
+
+---
+
+## 4. Учётные записи (п. 4)
+
+Раздел Accounts находится в меню профиля (аватар/имя пользователя в левом нижнем углу панели). Если не найдёшь, ищи пункт **Accounts** там.
+
+1. **Accounts → Users → + Add User**.
+2. Заполни:
+   - Username `Tsymbalov`.
+   - Password: придумай и запиши. Кнопка с кубиком рядом с полем генерирует пароль.
+   - **Temporary password**: сними галку, иначе потребует смену при первом входе.
+   - Role **TW Admin**.
+   - First name `Ivan`, Last name `Tsymbalov` (подставь своё имя).
+   - **User enabled** включён → **Add user**.
+3. Повтори для `User` с ролью **TW User** и для `Auditor` с ролью **TW Auditor**.
+4. Скриншот списка пользователей (как рис. 3.9).
+5. Для фиксации различий в правах зайди каждым пользователем (удобно в окнах инкогнито) и проверь:
+   - **Auditor**: только просмотр, кнопки создания/сохранения недоступны.
+   - **User**: полный доступ, кроме Accounts (пользователи и организации).
+   - **Admin**: всё, включая Accounts.
+
+   Сделай по скриншоту, например раздел Policies у каждого.
+
+---
+
+## 5. Политика (п. 5)
+
+1. **WAF → Policies → + Create Policy** (верхний правый угол).
+2. Name = `TsymbalovJuiceShop`, «Copy From» оставь пустым → **Create**. По умолчанию режим **DetectionOnly**.
+3. Открой настройки политики (**Policy settings**): нажми на название политики и найди кнопку настроек/шестерёнку.
+4. **Security rules properties**:
+   - Режим работы правил: выбери **Self-Contained Mode**.
+   - Уровень паранойи: **PL2** (в задании опечатка «BPL2»).
+   - **Update**.
+5. Вкладка **Properties**: убедись, что **SecRuleEngine = DetectionOnly**.
+
+Точные названия переключателей в твоей версии (v1.5/1.7) могут слегка отличаться. Ищи те, что названы Self-Contained/Anomaly Scoring и Paranoia Level.
+
+---
+
+## 6. Сертификат (п. 6)
+
+1. **Certificates → Certificates → + Add certificate**.
+2. Вкладка **Self-Signed**:
+   - Name = `tsymbalov.bu`.
+   - Organization: оставь по умолчанию.
+   - Domain: введи `tsymbalov.bu` и **обязательно нажми Enter**, пока не появится «чип» домена.
+   - **Valid Until**: в методичке стоит 31.12.2026, но сейчас уже ноябрь 2026, и сертификат умрёт через ~7 недель. Поставь **31.12.2028**.
+3. Подтверди создание кнопкой внизу формы.
+4. Нажми на созданный сертификат, чтобы показать детали, и сделай скриншот: Name, Issuer, Distinguished Name `CN=tsymbalov.bu`, Valid From/Until.
+
+---
+
+## 7. Сервер и локация (п. 7)
+
+1. **WAF → Policies** → разверни `TsymbalovJuiceShop` → блок **Servers → + Create Server**:
+   - Domain name = `tsymbalov.bu`.
+   - IP = `192.168.213.252`, Port = `443`, HTTP2 не включай.
+   - Переключатель **HTTPS** включён, Certificate = `tsymbalov.bu`.
+   - **Create**.
+2. Нажми **Edit** напротив созданного сервера → в правом верхнем углу **Edit Location** → **Create Location**:
+   - Location = `/`.
+   - Proxy pass → переключатель **Custom address**.
+   - Host = `192.168.213.100`, Port = `80`, Protocol = `HTTP`.
+   - Proxy HTTP version = `1.1`.
+   - «For WebSocket» оставь выключенным, как в методичке.
+   - **Create**.
+3. Проверка с хоста. Запись в hosts уже добавил скрипт п. 1 (`192.168.213.252 tsymbalov.bu`). Если делал вручную, открой Блокнот от администратора → `C:\Windows\System32\drivers\etc\hosts` → добавь строку `192.168.213.252 tsymbalov.bu`.
+4. Открой в браузере `https://tsymbalov.bu` (подтверди предупреждение о сертификате). Должен открыться Juice Shop. Скриншот, как рис. 3.16.
+5. Проверка без браузера (PowerShell на хосте):
+   ```powershell
+   curl.exe -k -I --resolve tsymbalov.bu:443:192.168.213.252 https://tsymbalov.bu/
+   ```
+6. Поползай по Juice Shop пару минут, затем сделай скриншоты **Access logs** и **Events** (левое меню TheWall).
+
+---
+
+## 8. Ложноположительные срабатывания (п. 8)
+
+1. Походи по Juice Shop: главная, поиск, логин, корзина. В **Events** появятся записи (Juice Shop шлёт запросы на `/socket.io/`).
+2. Для каждого срабатывания, которое явно легитимно, запиши **Rule ID** и сделай скриншот события. Типичный случай: **920420** (Content-Type `text/plain` не разрешён).
+3. Исключение для 920420: **WAF → Policies** → Policy settings → **Security rules properties → Allowed Content-Types → + Add Text** → введи `text/plain` → Enter → **Update**.
+4. Для остальных ложных срабатываний: Policy settings → **Exclusions for security rules** → добавь исключение по Rule ID. Если форма позволяет, сузь его по URL или параметру, чтобы не отключать правило глобально. Скриншот с настройкой исключения.
+5. Повтори действия на сайте и убедись, что новых событий с этими ID нет.
+
+---
+
+## 9. SQL-инъекции в DetectionOnly (п. 9)
+
+1. Запусти **Burp Suite Community** (Temporary project → Use Burp defaults → Start Burp).
+2. **Proxy → Intercept**: нажми **Intercept is on** до состояния **off**, иначе всё будет висеть в очереди. Нажми **Open browser**.
+3. В браузере Burp открой `https://tsymbalov.bu/WebGoat/login` → **register yourself as a new user** → заведи пользователя (например `tsymbalov`) → войди.
+4. Меню слева: **(A3) Injection → SQL Injection (intro)**, страницы **10 и 11** (как требует задание). Нумерация страниц зависит от версии: ориентир, что в примере методички используется страница с полями Employee Name / Authentication TAN (запрос `/WebGoat/SqlInjection/attack8`).
+5. Payload'ы из учебных заданий WebGoat:
+   - Employee Name: `Smith`, Authentication TAN: `3SL99A' or '1'='1` → **Get department**.
+   - Для задания с числовым параметром: в поле User_Id вводится `1 or 1=1` (поле Login_Count любое число).
+6. В Burp: **Proxy → HTTP history** → найди POST `/WebGoat/SqlInjection/attack…` → скриншот панелей **Request** и **Response** (как рис. 3.26). Параллельно скриншот страницы с результатом (рис. 3.27).
+7. В TheWall → **Events**: найди событие по этому запросу (например, **Rule ID 942100**). Скриншот (как рис. 3.28). Действие будет 200, так как режим прозрачный.
+
+---
+
+## 10. Блокирующий режим (п. 10)
+
+1. TheWall → Policy settings → **Properties** → **SecRuleEngine = On** → **Update**.
+2. Повтори в браузере Burp обе инъекции из п. 9. Должна появиться страница **403. Your request is blocked since it was identified as a malicious one** с Request ID. Скриншот (рис. 3.30).
+3. Burp → HTTP history: скриншот запроса и ответа 403.
+4. TheWall → **Events**: скриншот события с блокировкой (Action: 403).
+
+Быстрая проверка блокировки без браузера:
+```powershell
+curl.exe -k -s -o NUL -w "%{http_code}`n" -G --resolve tsymbalov.bu:443:192.168.213.252 --data-urlencode "q=test' or '1'='1" https://tsymbalov.bu/rest/products/search
+```
+Ожидаемо: **403** при режиме On, **200** при DetectionOnly.
+
+---
+
+## 11. Что сохраняется после перезапуска
+
+| Что | Где хранится | Как гарантировано |
+|---|---|---|
+| IP Apache VM | `/etc/netplan/50-cloud-init.yaml` | cloud-init отключён, права 600 |
+| Сервисы Apache, WebGoat, Juice Shop | systemd | `systemctl enable` в скрипте |
+| Настройки адаптеров ВМ | конфиг VirtualBox | `modifyvm` / GUI |
+| DHCP выключен | конфиг VirtualBox | скрипт п. 1 |
+| Домен в hosts | файл hosts на хосте | запись добавляется один раз |
+| Конфигурация TheWall (политика, сертификат, сервер) | диск ВМ TheWall | делай **снимки** после п. 3, 7, 8, 10 |
+| Диск установщика | пустой привод | `emptydrive` |
+
+Порядок включения после перезагрузки хоста: сначала Apache VM, потом TheWall. Burp при этом перезапускается заново, так как проект временный.
+
+Для отчёта не забудь:
+- скриншот списка ВМ в VirtualBox (п. 3 содержания);
+- вывод и ответы на контрольные вопросы.
+
+Могу сделать это руководство Claude Doc, который можно редактировать и скачать как Word/PDF. Если пришлёшь скриншот или текст ошибки на любом шаге (особенно мастер TheWall или формы Policy/Server), помогу разобрать. Когда будешь готов, отвечу и на контрольные вопросы лабы 3.

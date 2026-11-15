@@ -1,0 +1,239 @@
+# Лабораторная работа №5: Базовая конфигурация МЭ pfSense (tsymbalov)
+
+## 0. Исходные данные (шифр 835 → первая цифра = 8)
+
+| Параметр | Значение |
+|---|---|
+| Сеть LANpfsense_Tsymbalov | **192.168.18.0/24** |
+| Сеть DMZpfsense_Tsymbalov | **192.168.118.0/24** |
+| LAN IP pfSense | **192.168.18.252/24** |
+| DHCP-пул LAN | **192.168.18.150–192.168.18.160** |
+| DMZ IP pfSense | **192.168.118.254/24** |
+| IP «Surname HTTP-server Nginx» в DMZ | **192.168.118.250**, шлюз **192.168.118.254** |
+| Порт HTTPS (GUI pfSense) | **18443** |
+| Порт SSH (pfSense) | **18222** |
+
+Важная оговорка по автоматизации: pfSense — это **FreeBSD**, а не Ubuntu. Готового bash/python-скриптинга «как в Linux ВМ» там нет — основная конфигурация идёт через веб-GUI или через текстовое консольное меню. Реальная автоматизация здесь — это: (1) первичная настройка интерфейсов через консоль по точным нажатиям клавиш, (2) быстрые правила фаервола одной командой через `easyrule` по SSH, (3) резервная копия/откат конфигурации через прямое копирование `config.xml` по SCP вместо клика «Backup» в GUI. Всё остальное (Wizard, пользователи/группы, DMZ-интерфейс) — через GUI, но с точными значениями полей, чтобы не было лишних кликов «куда попало».
+
+---
+
+## 1. Клонирование ВМ и создание сетей (GUI)
+
+1. VirtualBox → клон ВМ-шаблона **pfsense** → имя `Tsymbalov pfSense`.
+2. **Файл → Инструменты → Менеджер сетей → Сети NAT → Создать** (дважды):
+   - `LANpfsense_Tsymbalov`: IPv4 префикс `192.168.18.0/24`, **DHCP выключен**.
+   - `DMZpfsense_Tsymbalov`: IPv4 префикс `192.168.118.0/24`, **DHCP выключен**.
+3. Выключи ВМ → **Настроить → Сеть**:
+   - Адаптер 1: **NAT**.
+   - Адаптер 2: **Сеть NAT** → `LANpfsense_Tsymbalov`.
+   - Адаптер 3: **Сеть NAT** → `DMZpfsense_Tsymbalov`.
+   - На всех трёх адаптерах: **Дополнительно → Неразборчивый режим → Разрешить всё**.
+4. Запусти ВМ.
+
+---
+
+## 2. Первичная настройка через текстовую консоль pfSense (обязательно руками — до этого момента нет сети для SSH)
+
+На экране консоли pfSense появится меню вида:
+```
+0) Logout
+1) Assign Interfaces
+2) Set interface(s) IP address
+...
+```
+
+**Шаг 1 — назначение интерфейсов** (если ещё не назначены автоматически WAN/LAN/OPT1):
+1. Введи `1` (Assign Interfaces).
+2. На вопрос про VLAN — введи `n`.
+3. Для **WAN** введи имя первого адаптера (обычно `em0` или `vtnet0` — смотри список, который консоль покажет сама).
+4. Для **LAN** — второй адаптер.
+5. Для **OPT1** (будущий DMZ) — третий адаптер.
+6. Подтверди `y`.
+
+**Шаг 2 — IP-адрес на LAN**:
+1. Введи `2` (Set interface(s) IP address).
+2. Выбери интерфейс **LAN** (номер из списка).
+3. IP-адрес: `192.168.18.252`.
+4. Маска (CIDR): `24`.
+5. На вопрос про шлюз для LAN — оставь пустым (Enter), шлюз не нужен для LAN.
+6. На вопрос «Enable DHCP server on LAN?» → `y`.
+7. Диапазон DHCP: начало `192.168.18.150`, конец `192.168.18.160`.
+8. На вопрос про revert to HTTP as webConfigurator protocol → `n` (оставляем HTTPS).
+
+После этого WAN должен был получить адрес автоматически по DHCP (режим NAT на адаптере 1) — это видно прямо в консоли в строке «WAN (wan) -> em0 -> v4: ...».
+
+---
+
+## 3. Доступ к GUI и Wizard
+
+1. Запусти **«Tsymbalov Ubuntu_Desktop»**, подключи её адаптер к `LANpfsense_Tsymbalov`, проверь, что она получила IP по DHCP (из пула `.150–.160`) и шлюз `192.168.18.252`.
+2. В браузере этой ВМ открой `https://192.168.18.252` → подтверди самоподписанный сертификат → логин `admin` / пароль по умолчанию `pfsense`.
+3. Пройди **Setup Wizard**, конкретные поля:
+   - Шаг 2 (General): Hostname — `tsymbalov`, Domain — `bu`, **NTP Server — `time.belgim.by`**, DNS — те, что скажет преподаватель.
+   - Шаг 4 (WAN): оставь DHCP (как уже настроено), сними галки, если появились автоматически, на RFC1918/bogon блокировки — ниже я их всё равно сниму отдельно через Interfaces→WAN.
+   - Шаг 5 (LAN): IP уже `192.168.18.252/24` — просто подтверди.
+   - Шаг 6: задай новый пароль администратора (не `pfsense`).
+   - Шаг 7–9: **Reload**, дождись перезагрузки, **Finish**.
+
+---
+
+## 4. Снять блокировку RFC1918/bogon на WAN (если WAN получил «серый» IP от VirtualBox NAT — а он его получит)
+
+**Interfaces → WAN**, внизу секции **Reserved Networks**:
+- Сними галку **Block private networks and loopback addresses**.
+- Сними галку **Block bogon networks**.
+- **Save → Apply Changes**.
+
+(Если этого не сделать — WAN из диапазона 10.0.x.x у pfSense будет сам себе резать трафик, т.к. 10.0.0.0/8 попадает под RFC1918.)
+
+---
+
+## 5. Порты HTTPS/SSH и ограничение доступа к GUI
+
+1. **System → Advanced → Admin Access**:
+   - **TCP port** (для HTTPS webConfigurator) = `18443`.
+   - Включи **Enable Secure Shell** → порт **18222**.
+   - **Save**.
+2. Переподключись в браузере уже на `https://192.168.18.252:18443`.
+3. **Firewall → Rules → WAN** — по умолчанию весь WAN заблокирован (кроме служебных правил) — это нормально, именно так и должно остаться для внешнего доступа к GUI.
+4. Разрешить доступ к GUI/SSH **только** с хостового устройства (через WAN, по NAT-адресу хоста в VirtualBox NAT — обычно `10.0.2.2`) и с LAN-сети:
+   - **Firewall → Rules → WAN → Add**:
+     - Action: **Pass**
+     - Protocol: **TCP**
+     - Source: **Single host** → `10.0.2.2` (адрес хоста со стороны VirtualBox NAT — проверь реальный через `Diagnostics → Ping` или просто `arp`-таблицу гостя)
+     - Destination: **WAN address**, Destination port range: **18443** (повтори отдельным правилом для **18222**)
+     - **Log packets that are handled by this rule** — включить обязательно (галка Log).
+     - **Save → Apply Changes**.
+   - Правила LAN (Firewall → Rules → LAN) по умолчанию разрешают весь трафик из LAN — этого достаточно для доступа из LAN-сети по заданию, но добавь отдельно явное **Log** на правило доступа к портам 18443/18222 на LAN тоже, если хочешь логировать именно эти подключения, а не весь LAN-трафик целиком.
+
+---
+
+## 6. Пользователи и группы
+
+**System → User Manager → Groups → Add**:
+- Name: `monitoring`
+- Scope: Remote
+- В Assigned Privileges добавь: **WebCfg - Diagnostics page**, **WebCfg - Status: NTP**, **WebCfg - Status: Monitoring**, **WebCfg - Status: System Logs** (подбери конкретные пункты вида «WebCfg - Diagnostics» / «WebCfg - Status: ...» — названия в твоей версии могут отличаться на пару слов, смотри список и выбирай по смыслу «диагностика», «NTP», «мониторинг», «логи»).
+- **Save**.
+
+**System → User Manager → Users → Add** (дважды):
+1. Username `TsymbalovAdmin`, пароль — свой, **Group membership** → добавь в `admins`.
+2. Username `TsymbalovMon`, пароль — свой, **Expiration date** — последний день текущего семестра, **Group membership** → `monitoring`.
+
+Проверка входа: зайди на `https://192.168.18.252:18443` под каждым пользователем с ВМ из LAN-сети, убедись в разнице доступных разделов меню. Зафиксируй скриншотами.
+
+Проверка логов: **Status → System Logs → Auth** (или **Firewall** вкладка, в зависимости от версии) — там будут записи входов и срабатываний правил с Log, настроенных в п.5.
+
+---
+
+## 7. DMZ-интерфейс
+
+1. **Interfaces → Interface Assignments** — третий физический адаптер уже должен числиться как **OPT1** (если делал шаг 2 целиком). Если нет — добавь его здесь.
+2. Переименуй интерфейс: **Interfaces → OPT1** (или сразу страница настройки) → **Enable interface** ✓ → **Description**: `DMZ`.
+3. IPv4 Configuration Type: **Static IPv4**.
+4. IPv4 Address: `192.168.118.254/24`.
+5. **DHCP Server** для этого интерфейса — НЕ включать (по заданию DHCP в DMZ отключён).
+6. **Save → Apply Changes**.
+
+### Перенос Nginx-сервера в DMZ (автоматизируется — это Ubuntu)
+
+Выключи ВМ **«Tsymbalov HTTP-server Nginx»**, смени её сетевой адаптер на **Сеть NAT** → `DMZpfsense_Tsymbalov`, включи, затем:
+
+```bash
+#!/bin/bash
+# lr5_nginx_dmz.sh — запускать от root на "Tsymbalov HTTP-server Nginx"
+set -e
+IF="enp0s3"            # проверь актуальное имя: ip -br link
+STATIC_IP="192.168.118.250/24"
+GATEWAY="192.168.118.254"
+
+mkdir -p /root/netplan-backup
+for f in /etc/netplan/*.yaml; do [ -e "$f" ] && cp "$f" /root/netplan-backup/; done
+
+cat > /etc/netplan/50-cloud-init.yaml <<EOF
+network:
+  version: 2
+  ethernets:
+    $IF:
+      dhcp4: false
+      addresses: [$STATIC_IP]
+      routes:
+        - to: default
+          via: $GATEWAY
+      nameservers:
+        addresses: [8.8.8.8]
+EOF
+chmod 600 /etc/netplan/50-cloud-init.yaml
+netplan generate
+netplan apply
+sleep 1
+ip -br a
+ping -c2 8.8.8.8
+```
+
+---
+
+## 8. Правила трафика для DMZ (разрешить только ICMP/NTP/DNS/HTTP/HTTPS наружу, остальное — запретить)
+
+**Firewall → Rules → DMZ → Add**, создавай правила **именно в этом порядке** (сверху вниз — первое совпавшее правило побеждает), последним — Deny all:
+
+| # | Protocol | Source | Destination | Dest. port | Action |
+|---|---|---|---|---|---|
+| 1 | ICMP (Echo request) | DMZ net | **Single host 8.8.8.8** | — | Pass |
+| 2 | UDP | DMZ net | any | 123 (NTP) | Pass |
+| 3 | UDP/TCP | DMZ net | any | 53 (DNS) | Pass |
+| 4 | TCP | DMZ net | any | 80 (HTTP) | Pass |
+| 5 | TCP | DMZ net | any | 443 (HTTPS) | Pass |
+| 6 | any | DMZ net | any | any | **Block** (можно оставить implicit deny — в pfSense он уже есть по умолчанию в самом низу списка правил интерфейса, явное правило добавлять не обязательно, но для отчёта лучше добавить явно с Log) |
+
+Для скорости правила 2–5 можно добавить по одной команде через SSH вместо четырёх проходов по GUI-форме — через утилиту `easyrule`:
+
+```bash
+# заходим на pfSense по SSH (порт 18222), в консольном меню выбираем "8) Shell"
+ssh -p 18222 admin@192.168.18.252
+# внутри — выбери пункт меню 8 (Shell), затем:
+easyrule pass dmz udp any 123
+easyrule pass dmz udp any 53
+easyrule pass dmz tcp any 80
+easyrule pass dmz tcp any 443
+```
+`easyrule` не умеет ограничивать по конкретному IP назначения (8.8.8.8) одной командой так же гибко, как GUI — правило №1 (ICMP только к 8.8.8.8) надёжнее сделать через форму **Firewall → Rules → DMZ → Add**, как в таблице.
+
+---
+
+## 9. Port Forward на WAN → сервер в DMZ
+
+**Firewall → NAT → Port Forward → Add** (трижды — SSH, HTTPS, и ещё порты 9090/9093/4242 из задания):
+
+| Dest. port (на WAN pfSense) | Redirect target IP | Redirect port |
+|---|---|---|
+| 18222+1 свободный, напр. **2222** | 192.168.118.250 | 22 (SSH) |
+| 443 | 192.168.118.250 | 443 (HTTPS) |
+| 9090 | 192.168.118.250 | 9090 |
+| 9093 | 192.168.118.250 | 9093 |
+| 4242 | 192.168.118.250 | 4242 |
+
+pfSense сам создаёт связанное правило Firewall на WAN при сохранении Port Forward (галка «Add associated filter rule» по умолчанию включена) — не отключай её.
+
+Проверка с хоста:
+```bash
+curl -k https://<WAN_IP_pfSense>:443/
+ssh -p 2222 tsymbalov@<WAN_IP_pfSense>
+```
+`<WAN_IP_pfSense>` — смотри в Dashboard pfSense, строка WAN (это адрес, выданный VirtualBox NAT, обычно `10.0.2.15`, но с хоста он недоступен напрямую — для доступа с хоста реальнее пробросить порт самого адаптера NAT в VirtualBox (Настроить ВМ pfSense → Сеть → Адаптер 1 → Port Forwarding) на хостовый порт, и стучаться на `127.0.0.1:<host_port>`).
+
+---
+
+## 10. Резервная копия конфигурации — GUI и «скриптовый» вариант
+
+**Официально (как в задании)**: **Diagnostics → Backup & Restore → Download configuration as XML**.
+
+**Более быстрый вариант через SSH** (эквивалент, не требующий кликов в GUI каждый раз перед рискованным изменением):
+```bash
+scp -P 18222 admin@192.168.18.252:/cf/conf/config.xml ./tsymbalov-pfsense-backup-$(date +%F).xml
+```
+Восстановление тем же способом в обратную сторону (копируешь файл обратно и из консоли pfSense выбираешь перезагрузку, либо через GUI Restore — оно безопаснее, т.к. делает валидацию XML перед применением). Я рекомендую для отчёта использовать официальный путь через GUI (он гарантированно проверяет целостность файла), а SCP — просто как личный снэпшот перед экспериментами с правилами, чтобы не потерять доступ к pfSense.
+
+---
+
+Если на каком-то из консольных пунктов меню появятся другие формулировки/номера (зависит от версии pfSense) или правило не сохраняется с ошибкой валидации — пришли точный текст/скриншот, разберём на месте.

@@ -1,0 +1,347 @@
+# Гайд по выполнению ПЗ №5 — iptables + логирование (rsyslog) на `Tsymbalov Router`
+
+Данные: шифр 835 → третья цифра **5**, фамилия **Tsymbalov**.
+
+Работаем на ВМ **`Tsymbalov Router`** (у неё два интерфейса: один — NAT "наружу", другой — NatNetwork "внутрь", как настраивали в ПЗ1). Нужно заранее узнать два IP:
+
+| Что | Как узнать | Обычное значение |
+|---|---|---|
+| **HOST_IP** — как хостовая машина видна роутеру через обычный NAT-адаптер | Это стандартный виртуальный шлюз VirtualBox NAT | `10.0.2.2` |
+| **PC_IP** — адрес ВМ «Tsymbalov PC» (клиентская Windows/Linux-машина в той же NatNetwork) | На этой ВМ: `ipconfig` (Windows) или `ip a` (Linux) | что-то вида `192.168.25.X` |
+
+Подставь свой `PC_IP` в скрипт ниже перед запуском.
+
+---
+
+## Шаг 0. Проверка адаптеров (GUI)
+
+1. VirtualBox → выдели `Tsymbalov Router` → **Settings → Network**.
+2. **Adapter 1**: Attached to **NAT**.
+3. **Adapter 2**: Attached to **NAT Network**, Name: `NatNetwork_Tsymbalov`.
+4. OK → **Start** ВМ (если ещё не запущена).
+
+---
+
+## Шаг 1. Синхронизация времени (скрипт)
+
+```bash
+cat > setup_timesync.sh << 'SCRIPT_EOF'
+#!/usr/bin/env bash
+set -e
+
+echo ">>> 1. Конфиг systemd-timesyncd"
+sudo tee /etc/systemd/timesyncd.conf > /dev/null << EOF
+[Time]
+NTP=time.belgium.by
+FallbackNTP=1.by.pool.ntp.org
+RootDistanceMaxSec=5
+PollIntervalMinSec=32
+PollIntervalMaxSec=2048
+EOF
+
+echo ">>> 2. Установка часового пояса Минск"
+sudo timedatectl set-timezone Europe/Minsk
+
+echo ">>> 3. Активация и перезапуск службы"
+sudo systemctl enable --now systemd-timesyncd.service
+sudo systemctl restart systemd-timesyncd.service
+
+echo ">>> 4. Перезапуск rsyslog, чтобы подхватить новую зону"
+sudo systemctl restart rsyslog
+
+echo ">>> ПРОВЕРКА:"
+timedatectl status
+timedatectl timesync-status
+SCRIPT_EOF
+
+chmod +x setup_timesync.sh
+./setup_timesync.sh
+```
+
+**Персистентность:** `systemctl enable` — служба стартует сама при загрузке ОС, файл конфигурации на диске не исчезает. Скриншот вывода `timedatectl status` — в отчёт (п.2).
+
+---
+
+## Шаг 2. Базовые правила iptables + логирование SSH + защита от сканирования (скрипт)
+
+```bash
+cat > setup_iptables.sh << 'SCRIPT_EOF'
+#!/usr/bin/env bash
+set -e
+
+# === ПОДСТАВЬ СВОЙ IP ===
+PC_IP="192.168.25.XX"   # <-- замени на реальный IP ВМ Tsymbalov PC
+HOST_IP="10.0.2.2"      # стандартный адрес хоста через обычный NAT-адаптер
+SURNAME="Tsymbalov"
+# =========================
+
+echo ">>> 0. Установка iptables и iptables-persistent"
+sudo apt-get update
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iptables iptables-persistent
+
+echo ">>> 1. Очистка текущих правил INPUT (чистый старт)"
+sudo iptables -F INPUT
+sudo iptables -X LOG_DROP 2>/dev/null || true
+sudo iptables -X LOG_DROP_TCPSCAN 2>/dev/null || true
+sudo iptables -P INPUT ACCEPT   # временно, чтобы не отрезать себя от SSH при настройке
+
+echo ">>> 2. Создание пользовательской цепочки LOG_DROP_TCPSCAN (XMAS + FIN scan)"
+sudo iptables -N LOG_DROP_TCPSCAN
+sudo iptables -A LOG_DROP_TCPSCAN -p tcp --tcp-flags ALL FIN,PSH,URG \
+    -j LOG --log-prefix "TCP XMAS SCAN! " --log-level 4
+sudo iptables -A LOG_DROP_TCPSCAN -p tcp --tcp-flags ALL FIN,PSH,URG -j DROP
+sudo iptables -A LOG_DROP_TCPSCAN -p tcp --tcp-flags FIN,ACK FIN \
+    -j LOG --log-prefix "TCP FIN SCAN! " --log-level 4
+sudo iptables -A LOG_DROP_TCPSCAN -p tcp --tcp-flags FIN,ACK FIN -j DROP
+
+echo ">>> 3. Создание пользовательской цепочки LOG_DROP (для неразрешённых SSH-попыток)"
+sudo iptables -N LOG_DROP
+sudo iptables -A LOG_DROP -p tcp -m tcp --dport 22 -m state --state NEW \
+    -j LOG --log-prefix "Failed SSH connection: " --log-level 4
+sudo iptables -A LOG_DROP -p tcp -m tcp --dport 22 -m state --state NEW -j DROP
+
+echo ">>> 4. Сборка цепочки INPUT в нужном порядке"
+# 4.1 Проверка на сканирование — САМОЕ ПЕРВОЕ правило, для всего трафика
+sudo iptables -A INPUT -p tcp -j LOG_DROP_TCPSCAN
+
+# 4.2 Разрешить весь трафик на loopback
+sudo iptables -A INPUT -i lo -j ACCEPT
+
+# 4.3 Логирование ВСЕХ новых SSH-подключений (разрешённых и нет — на этом этапе ещё не решено)
+sudo iptables -A INPUT -p tcp -m tcp --dport 22 -m state --state NEW \
+    -j LOG --log-prefix "New SSH connection: " --log-level 6
+
+# 4.4 Логирование завершения SSH-соединений (флаг FIN)
+sudo iptables -A INPUT -p tcp -m tcp --dport 22 --tcp-flags FIN FIN \
+    -j LOG --log-prefix "SSH connection CLOSE: " --log-level 6
+
+# 4.5 Разрешить SSH с ВМ Tsymbalov PC
+sudo iptables -A INPUT -s ${PC_IP} -p tcp -m tcp --dport 22 -j ACCEPT
+
+# 4.6 Разрешить SSH с хоста (через обычный NAT-адаптер)
+sudo iptables -A INPUT -s ${HOST_IP} -p tcp -m tcp --dport 22 -j ACCEPT
+
+# 4.7 Все прочие попытки SSH (не от PC_IP и не от HOST_IP) — считаются неудачными/заблокированными
+sudo iptables -A INPUT -p tcp -m tcp --dport 22 -m state --state NEW -j LOG_DROP
+
+echo ">>> 5. Установка политики по умолчанию DROP (применяется последней!)"
+sudo iptables -P INPUT DROP
+
+echo ">>> 6. Проверка правил"
+sudo iptables --line-numbers -vnL
+
+echo ">>> 7. Сохранение правил в требуемый методичкой файл"
+sudo mkdir -p /etc/iptables
+sudo iptables-save | sudo tee /etc/iptables/iptables${SURNAME}.rules > /dev/null
+
+echo ">>> 8. Копия в стандартный путь — ЭТО обеспечивает сохранение правил после перезагрузки"
+sudo cp /etc/iptables/iptables${SURNAME}.rules /etc/iptables/rules.v4
+sudo systemctl enable netfilter-persistent
+sudo systemctl restart netfilter-persistent
+
+echo ">>> ГОТОВО"
+SCRIPT_EOF
+
+chmod +x setup_iptables.sh
+./setup_iptables.sh
+```
+
+### Почему это переживёт перезагрузку
+- `iptables-save` создаёт **файл**, он сам по себе не теряется — но правила ядра (runtime) обнуляются при ребуте, если их не восстановить.
+- Методичка просит сохранить именно в `/etc/iptables/iptablesTsymbalov.rules` — для отчёта это сделано отдельной командой.
+- Для реальной персистентности пакет `iptables-persistent` (служба `netfilter-persistent`) автоматически восстанавливает правила **из `/etc/iptables/rules.v4`** при каждой загрузке ОС — поэтому скрипт копирует туда же содержимое и включает (`enable`) службу.
+- Если ты поменяешь правила вручную позже — не забудь пересохранить обоими путями:
+```bash
+sudo iptables-save | sudo tee /etc/iptables/iptablesTsymbalov.rules /etc/iptables/rules.v4 > /dev/null
+```
+
+### Проверка п.3.4 (скриншот для отчёта)
+```bash
+sudo iptables --line-numbers -vnL
+```
+Попробуй подключиться по SSH с хоста и с `Tsymbalov PC` — должно пройти. Попробуй с любой другой ВМ (например, `Tsymbalov Ubuntu`) — должно быть отклонено (зависнет/откажет).
+
+---
+
+## Шаг 3. Настройка rsyslog — разведение логов по файлам (скрипт)
+
+```bash
+cat > setup_rsyslog.sh << 'SCRIPT_EOF'
+#!/usr/bin/env bash
+set -e
+
+SURNAME="Tsymbalov"
+
+echo ">>> 1. Редирект логов 'New SSH / SSH connection CLOSE' в Surname_iptables_SSH.log"
+sudo tee /etc/rsyslog.d/10-iptables-ssh.conf > /dev/null << EOF
+:msg, contains, "New SSH connection:" -/var/log/${SURNAME}_iptables_SSH.log
+& ~
+:msg, contains, "SSH connection CLOSE:" -/var/log/${SURNAME}_iptables_SSH.log
+& ~
+EOF
+
+echo ">>> 2. Редирект 'Failed SSH connection' в iptables_Failed_SSH.log"
+sudo tee /etc/rsyslog.d/20-iptables-failedssh.conf > /dev/null << EOF
+:msg, contains, "Failed SSH connection:" -/var/log/iptables_Failed_SSH.log
+& ~
+EOF
+
+echo ">>> 3. Редирект сканирований XMAS/FIN в iptables_TCPSCAN.log"
+sudo tee /etc/rsyslog.d/30-iptables-tcpscan.conf > /dev/null << EOF
+:msg, contains, "TCP XMAS SCAN!" -/var/log/iptables_TCPSCAN.log
+& ~
+:msg, contains, "TCP FIN SCAN!" -/var/log/iptables_TCPSCAN.log
+& ~
+EOF
+
+echo ">>> 4. Создание файлов логов заранее (чтобы не было ошибок прав)"
+sudo touch /var/log/${SURNAME}_iptables_SSH.log /var/log/iptables_Failed_SSH.log /var/log/iptables_TCPSCAN.log
+sudo chmod 640 /var/log/${SURNAME}_iptables_SSH.log /var/log/iptables_Failed_SSH.log /var/log/iptables_TCPSCAN.log
+
+echo ">>> 5. Перезапуск rsyslog"
+sudo systemctl restart rsyslog
+sudo systemctl enable rsyslog
+
+echo ">>> ГОТОВО"
+SCRIPT_EOF
+
+chmod +x setup_rsyslog.sh
+./setup_rsyslog.sh
+```
+
+Конфиги rsyslog — это файлы на диске, они не "теряются" при ребуте, служба `rsyslog` уже `enabled` по умолчанию в Ubuntu.
+
+### Проверка п.4–5 (сгенерировать события и сделать скриншоты)
+
+С хоста или с `Tsymbalov PC` подключись по SSH к роутеру несколько раз (и отключись):
+```bash
+ssh имя_пользователя@192.168.25.252
+# затем exit
+```
+С любой другой машины (например, с `Tsymbalov Ubuntu`) попробуй тоже подключиться — получишь отказ, это и есть "неудачная попытка":
+```bash
+ssh test@192.168.25.252
+```
+
+Проверка логов на `Tsymbalov Router`:
+```bash
+sudo tail -20 /var/log/Tsymbalov_iptables_SSH.log
+sudo tail -20 /var/log/iptables_Failed_SSH.log
+date   # убедиться, что время соответствует зоне Minsk (UTC+3)
+```
+
+---
+
+## Шаг 4. Реализация XMAS и FIN сканирования (с `Tsymbalov Ubuntu`)
+
+```bash
+cat > run_scans.sh << 'SCRIPT_EOF'
+#!/usr/bin/env bash
+set -e
+
+TARGET="192.168.25.252"
+
+echo ">>> Установка nmap (если не установлен)"
+sudo apt install -y nmap
+
+echo ">>> XMAS scan"
+sudo nmap -sX -p 22 ${TARGET}
+
+sleep 2
+
+echo ">>> FIN scan"
+sudo nmap -sF -p 22 ${TARGET}
+SCRIPT_EOF
+
+chmod +x run_scans.sh
+./run_scans.sh
+```
+
+Проверка на `Tsymbalov Router` (п.6 отчёта):
+```bash
+sudo tail -20 /var/log/iptables_TCPSCAN.log
+sudo iptables -nvL LOG_DROP_TCPSCAN --line-numbers
+```
+Должны увеличиться счётчики `pkts`/`bytes` в выводе этой цепочки — скриншот для отчёта.
+
+---
+
+## Шаг 5. Настройка ротации логов (скрипт, п.7)
+
+```bash
+cat > setup_logrotate.sh << 'SCRIPT_EOF'
+#!/usr/bin/env bash
+set -e
+
+SURNAME="Tsymbalov"
+
+sudo tee /etc/logrotate.d/iptables > /dev/null << EOF
+/var/log/${SURNAME}_iptables_SSH.log {
+daily
+rotate 7
+compress
+create
+missingok
+notifempty
+}
+/var/log/iptables_Failed_SSH.log {
+daily
+rotate 7
+compress
+create
+missingok
+notifempty
+}
+/var/log/iptables_TCPSCAN.log {
+daily
+rotate 7
+compress
+create
+missingok
+notifempty
+}
+EOF
+
+echo ">>> Проверка плана ротации (без фактического выполнения)"
+sudo logrotate -d /etc/logrotate.d/iptables
+
+echo ">>> Принудительный тестовый запуск ротации (создаёт архивы)"
+sudo logrotate -f /etc/logrotate.d/iptables
+
+echo ">>> Проверка созданных архивов"
+ls -la /var/log/ | grep -E "${SURNAME}_iptables_SSH|iptables_Failed_SSH|iptables_TCPSCAN"
+SCRIPT_EOF
+
+chmod +x setup_logrotate.sh
+./setup_logrotate.sh
+```
+
+Файл `/etc/logrotate.d/iptables` — просто файл на диске, logrotate уже запускается по cron/systemd-timer автоматически в Ubuntu (пакет `logrotate` ставит таймер `logrotate.timer`/cron-job сам, доп. `enable` не требуется — только проверь, что он есть: `systemctl status logrotate.timer` или `cat /etc/cron.daily/logrotate`).
+
+Скриншоты для отчёта:
+```bash
+cat /etc/logrotate.d/iptables
+sudo logrotate -d /etc/logrotate.d/iptables
+ls -la /var/log/*.gz
+```
+
+---
+
+## Шаг 6. Финальный снимок конфигурации (п.8)
+
+```bash
+sudo iptables -L -vn --line-numbers
+```
+(Опечатка в методичке `--line-numeric` — правильный флаг именно `--line-numbers`.)
+
+---
+
+## Чеклист отчёта (п.5.3 методички)
+
+1. Цель работы.
+2. По пунктам 2–8 задания — результаты вывода команд/скриншотов из шагов 1–6 выше.
+3. Скриншот окна VirtualBox с запущенными ВМ.
+4. Вывод по работе — пара предложений про то, как связка iptables + rsyslog + logrotate обеспечивает контролируемый доступ по SSH, детектирование сканирования и управляемое хранение журналов.
+5. Ответы на контрольные вопросы 1–12 (теория из раздела 5.1 методички).
+
+**Важное замечание по диагностике:** если после применения `iptables -P INPUT DROP` ты потерял SSH-доступ к роутеру — в скрипте `setup_iptables.sh` политика ставится **самой последней**, уже после того как разрешающие правила для `PC_IP`/`HOST_IP` добавлены, поэтому отрезать себя не должно. Но если что-то пошло не так — зайди через консоль VirtualBox (не по SSH) и сбрось политику командой `sudo iptables -P INPUT ACCEPT`, проверь `PC_IP` ещё раз и перезапусти скрипт.

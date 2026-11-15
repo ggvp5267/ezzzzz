@@ -1,0 +1,343 @@
+# Гайд по выполнению ПЗ №7 — VLAN на pfSense + Mikrotik RouterOS
+
+Шифр **835** → первая цифра шифра — **8**. Из таблицы 7.1 для варианта 0 (см. оговорку ниже):
+
+| Параметр | Значение |
+|---|---|
+| Сеть для деления | **192.168.28.128/25** |
+| VLAN №1 | **20**, нужно **20** устройств |
+| VLAN №2 | **220**, нужно **10** устройств |
+
+> **ВАЖНАЯ ОГОВОРКА.** У меня нет самой методички ПЗ №7 с полной Таблицей 7.1 (я видел только уже готовый гайд под вариант 0). Базовую сеть `192.168.20.128/25` я пересчитал на `192.168.28.128/25` по той же логике `192.168.(20+первая цифра шифра)`, которая подтвердилась во всех остальных лабах/ПЗ — это я считаю надёжным. А вот конкретные **номера VLAN (`20` и `220`) и требуемое количество хостов (20 и 10)** взяты из таблицы 7.1 **для варианта 0** и просто перенесены как есть — я не знаю, совпадает ли твоя строка (первая цифра шифра = **8**) с этими же значениями. Сверься со своей методичкой по разделу 7.2/Таблица 7.1 для варианта 8: если там другие VLAN ID и/или другое число хостов — пересчитай VLSM-блоки ниже (размер `/27` или `/28` может измениться) и замени имена `VLAN20`/`VLAN220` на правильные по твоей таблице. Если пришлёшь таблицу 7.1 — я пересчитаю точно.
+
+## VLSM-расчёт (нужен для отчёта и для настройки сетей)
+
+Делим `192.168.28.128/25` (диапазон .128–.255, 128 адресов) методом VLSM — сначала под большую потребность:
+
+**VLAN 20 (нужно 20 хостов → берём блок на 32 адреса = /27)**
+- Сеть: `192.168.28.128/27`
+- Диапазон хостов: `192.168.28.129 – 192.168.28.158`
+- Broadcast: `192.168.28.159`
+- Маска: `255.255.255.224`
+- Шлюз (адрес pfSense на этом VLAN): `192.168.28.129`
+
+**VLAN 220 (нужно 10 хостов → берём блок на 16 адресов = /28)**
+- Сеть: `192.168.28.160/28`
+- Диапазон хостов: `192.168.28.161 – 192.168.28.174`
+- Broadcast: `192.168.28.175`
+- Маска: `255.255.255.240`
+- Шлюз: `192.168.28.161`
+
+Остаток `192.168.28.176 – 192.168.28.255` (80 адресов) — резерв, никуда не используется.
+
+Именование по заданию: `VLAN20` и `VLAN220`.
+
+---
+
+## Шаг 1. Создание трёх NAT Networks в VirtualBox (GUI)
+
+Это настраивается на **хосте** через VirtualBox → **File → Preferences → Network → NAT Networks** → кнопка **+** (добавить). Повтори три раза:
+
+### Сеть 1 — `LANpfsense_Tsymbalov`
+- Name: `LANpfsense_Tsymbalov`
+- Network CIDR: `192.168.100.0/24` *(подставь реальную подсеть LAN-интерфейса твоей `Tsymbalov pfSense`, если она уже сконфигурирована в предыдущих работах — иначе используй эту)*
+- ☑ Supports DHCP — **можно оставить включённым**, т.к. это не VLAN, а обычный линк pfSense↔Mikrotik.
+
+### Сеть 2 — `VLAN20`
+- Name: `VLAN20`
+- Network CIDR: `192.168.28.128/27`
+- ☐ Supports DHCP — **выключить** (методичка требует деактивировать DHCP здесь, так как адреса будут раздаваться с pfSense через VLAN-интерфейс).
+
+### Сеть 3 — `VLAN220`
+- Name: `VLAN220`
+- Network CIDR: `192.168.28.160/28`
+- ☐ Supports DHCP — **выключить**.
+
+Нажми **OK** после каждой — конфигурация сохраняется в `VirtualBox.xml` на хосте автоматически, пересоздавать при перезапуске не нужно.
+
+---
+
+## Шаг 2. Клонирование и настройка адаптеров ВМ `Tsymbalov Mikrotik` (GUI)
+
+1. ПКМ по базовому шаблону `Mikrotik` → **Clone...** → имя `Tsymbalov Mikrotik` → **Full Clone** → Clone.
+2. Выдели `Tsymbalov Mikrotik` → **Settings → Network**:
+
+| Адаптер | Attached to | Name | Promiscuous Mode |
+|---|---|---|---|
+| Adapter 1 | NAT Network | `LANpfsense_Tsymbalov` | **Allow All** |
+| Adapter 2 | NAT Network | `VLAN20` | **Allow All** |
+| Adapter 3 | NAT Network | `VLAN220` | **Allow All** |
+| Adapter 4 | Bridged Adapter | (физический адаптер хоста) | **Allow All** |
+
+Для каждого адаптера: вкладка **Advanced** → **Promiscuous Mode** → **Allow All** (рис. 7.19 методички).
+
+3. **Start** ВМ `Tsymbalov Mikrotik`.
+
+---
+
+## Шаг 3. Первичная настройка Mikrotik через CLI (консоль VirtualBox)
+
+При первом входе пользователь `admin` без пароля — консоль сама предложит задать новый пароль.
+
+```
+# после запроса "Please press Enter to continue" и установки пароля:
+admin
+<новый пароль>
+<подтверждение>
+```
+
+Проверка интерфейсов и адресов (п.2 отчёта):
+```
+/ip address print
+/interface print
+```
+Скриншот вывода — в отчёт.
+
+---
+
+## Шаг 4. Подключение по WinBox (GUI, с хоста)
+
+1. Запусти **WinBox** на хосте.
+2. На вкладке **Neighbors** должен появиться Mikrotik с MAC-адресом (через bridged-адаптер 4).
+3. Дважды кликни по MAC-адресу → введи `admin` и установленный пароль → **Connect**.
+
+---
+
+## Шаг 5. Полная настройка Mikrotik одним скриптом (через терминал WinBox)
+
+Это ключевой момент автоматизации — вместо кликов по множеству разделов (Interfaces, Bridge, VLANs, Ports, IP) весь конфиг накатывается одним вставленным CLI-скриптом.
+
+В WinBox: **New Terminal** (иконка терминала в левом меню) → вставь целиком:
+
+```
+# === 1. Переименование интерфейсов под их роли ===
+/interface ethernet set [find default-name=ether1] name=toPfSense
+/interface ethernet set [find default-name=ether2] name=toVLAN20
+/interface ethernet set [find default-name=ether3] name=toVLAN220
+/interface ethernet set [find default-name=ether4] name=mgmt
+
+# === 2. Статическая конфигурация management-интерфейса (адаптер4, bridged) ===
+/ip address add address=192.168.1.250/24 interface=mgmt
+/ip route add gateway=192.168.1.1
+/ip dns set servers=8.8.8.8
+
+# === 3. Создание моста и портов ===
+/interface bridge add name=bridge1
+
+/interface bridge port add bridge=bridge1 interface=toPfSense frame-types=admit-only-vlan-tagged
+/interface bridge port add bridge=bridge1 interface=toVLAN20 pvid=20 frame-types=admit-only-untagged-and-priority-tagged
+/interface bridge port add bridge=bridge1 interface=toVLAN220 pvid=220 frame-types=admit-only-untagged-and-priority-tagged
+
+# === 4. Включение VLAN filtering и Ingress Filtering ===
+/interface bridge set bridge1 vlan-filtering=yes ingress-filtering=yes
+
+# === 5. Добавление VLAN 20 и 220 с тегированным портом к pfSense и нетегированными к конечным устройствам ===
+/interface bridge vlan add bridge=bridge1 vlan-ids=20 tagged=toPfSense untagged=toVLAN20
+/interface bridge vlan add bridge=bridge1 vlan-ids=220 tagged=toPfSense untagged=toVLAN220
+
+# === ПРОВЕРКА ===
+/interface print
+/interface bridge port print
+/interface bridge vlan print
+/ip address print
+```
+
+**Поясни замену**: подставь свой реальный `192.168.1.1`/`192.168.1.250` под IP-диапазон физической сети хоста (bridged-адаптер) — узнать актуальный диапазон можно командой `ipconfig`/`ip a` на хосте.
+
+**Персистентность**: RouterOS сохраняет всю конфигурацию во внутреннюю базу (`/system reset-configuration` стирает, обычная работа и перезагрузка — нет). После `reboot` всё применённое выше остаётся без доп. действий.
+
+Скриншоты вывода `interface print`, `bridge port print`, `bridge vlan print` — в отчёт (п.3.2–3.3, аналог рис. 7.6, 7.9).
+
+---
+
+## Шаг 6. Настройка VLAN на `Tsymbalov pfSense` (GUI)
+
+### 6.1 Добавление VLAN-тегов
+**Interfaces → Assignments → VLANs** → **+ Add**:
+
+- VLAN 1: **Parent Interface**: интерфейс, смотрящий в сторону Mikrotik (LAN или OPT, который привязан к `LANpfsense_Tsymbalov`) → **VLAN Tag**: `20` → **Description**: `VLAN20_Tsymbalov` → **Save**.
+- VLAN 2: аналогично, **VLAN Tag**: `220` → **Description**: `VLAN220_Tsymbalov` → **Save**.
+
+### 6.2 Создание логических интерфейсов
+**Interfaces → Assignments → Interface Assignments** → в выпадающем списке найди созданные VLAN-теги → **+ Add** для каждого.
+
+Зайди в настройки каждого нового интерфейса (клик по его имени, напр. `OPT1`):
+- ☑ **Enable interface**.
+- **Description**: `VLAN20` (для первого), `VLAN220` (для второго).
+- **IPv4 Configuration Type**: `Static IPv4`.
+- Для VLAN20: **IPv4 Address**: `192.168.28.129` / `27`.
+- Для VLAN220: **IPv4 Address**: `192.168.28.161` / `28`.
+- **Save** → **Apply Changes**.
+
+### 6.3 DHCP-серверы для VLAN
+**Services → DHCP Server** → вкладка соответствующего интерфейса (напр. `VLAN20`):
+- ☑ **Enable DHCP server on VLAN20 interface**.
+- **Range**: от `192.168.28.130` до `192.168.28.157` (оставляем .129 под шлюз, .158 свободен про запас).
+- **Save**.
+
+Повтори для VLAN220:
+- **Range**: от `192.168.28.162` до `192.168.28.173`.
+- **Save**.
+
+Скриншоты — в отчёт (аналог рис. 7.10–7.13, 7.20).
+
+---
+
+## Шаг 7. Подключение конечных ВМ к VLAN (GUI)
+
+1. VirtualBox → `Tsymbalov Ubuntu` → **Settings → Network → Adapter 1** → Attached to: **NAT Network** → Name: `VLAN20`.
+2. VirtualBox → `Ubuntu-PC` → **Settings → Network → Adapter 1** → Attached to: **NAT Network** → Name: `VLAN220`.
+3. Запусти обе ВМ.
+4. Проверка получения адреса по DHCP:
+```bash
+ip a
+```
+На `Tsymbalov Ubuntu` должен быть адрес из `192.168.28.130–157`, на `Ubuntu-PC` — из `192.168.28.162–173`.
+
+---
+
+## Шаг 8. Проверка связности + базовые правила межсетевого экрана (п.6)
+
+### 8.1 Проверка "без правил" (ожидаемо не работает)
+На `Tsymbalov Ubuntu`:
+```bash
+ping -c 3 8.8.8.8
+nslookup google.com
+curl -I http://example.com
+```
+Всё должно таймаутиться — в отчёт как демонстрация "правил по умолчанию" (рис. 7.14).
+
+### 8.2 Тестовые разрешающие правила (GUI pfSense)
+**Firewall → Rules →** вкладка `VLAN20`:
+- **+ Add**:
+  - Action: `Pass`, Protocol: `ICMP`, Source: `VLAN20 net`, Destination: `any` → Save.
+- **+ Add**:
+  - Action: `Pass`, Protocol: `TCP`, Source: `VLAN20 net`, Destination: `any`, Destination Port Range: `80–443` → Save.
+- **+ Add**:
+  - Action: `Pass`, Protocol: `UDP`, Source: `VLAN20 net`, Destination: `DNS server (адрес твоего DNS)`, Destination Port: `53` → Save.
+
+**Apply Changes**. Повтори аналогично на вкладке `VLAN220`.
+
+### 8.3 Повторная проверка (п.6.2)
+```bash
+ping -c 3 8.8.8.8
+nslookup google.com
+curl -I http://example.com
+```
+Теперь должно пройти — скриншот в отчёт (аналог рис. 7.15).
+
+### 8.4 TCP SYN сканирование между VLAN (п.6.3)
+На `Tsymbalov Ubuntu`:
+```bash
+cat > scan_crossvlan.sh << 'SCRIPT_EOF'
+#!/usr/bin/env bash
+set -e
+UBUNTU_PC_IP="ПОДСТАВЬ_IP_UBUNTU_PC"
+sudo apt install -y nmap
+sudo nmap -sS -p 1-1000 ${UBUNTU_PC_IP}
+SCRIPT_EOF
+chmod +x scan_crossvlan.sh
+./scan_crossvlan.sh
+```
+Так как явного правила `Pass` между VLAN20 и VLAN220 ещё нет — сканирование должно **не проходить** (все порты filtered). Скриншот — в отчёт, как демонстрация изоляции между VLAN по умолчанию.
+
+---
+
+## Шаг 9. Захват трафика на pfSense (GUI) — п.7
+
+1. **Diagnostics → Packet Capture**.
+2. **Interface**: выбери внутренний интерфейс (тот, что смотрит в сторону Mikrotik / LAN).
+3. **Count**: `0` (без ограничения, остановишь вручную) или задай разумное число, например `500`.
+4. Нажми **Start**.
+5. На `Tsymbalov Ubuntu` выполни:
+```bash
+ping -c 3 8.8.8.8
+nslookup google.com
+curl -I http://example.com
+./scan_crossvlan.sh
+```
+6. Вернись на pfSense → **Stop**.
+7. Нажми **Download Capture** — скачается `.cap`-файл на хост.
+8. Открой этот файл в **Wireshark** на хосте.
+9. В строке фильтра последовательно примени:
+   - `icmp` — найти ping-пакеты.
+   - `dns` — найти nslookup-запросы.
+   - `http` или `tls.handshake` — найти curl-трафик.
+   - `tcp.flags.syn==1 && tcp.flags.ack==0` — найти пакеты сканирования nmap.
+10. Сделай скриншоты каждого фрагмента — в отчёт (п.7.4, аналог рис. 7.16–7.17).
+
+---
+
+## Шаг 10. Финальные правила межсетевого экрана (п.8) — GUI pfSense
+
+Сначала удали/отключи тестовые правила из шага 8.2 (или отредактируй под точные требования ниже). На вкладках `VLAN20` и `VLAN220` в **Firewall → Rules** настрой:
+
+### На вкладке `VLAN20` (правило 8.1, 8.3, 8.2):
+1. **Pass**, UDP, Source: `VLAN20 net`, Destination: `<IP DNS-сервера>`, Port: `53` — доступ к DNS (п.8.1).
+2. **Pass**, ICMP, Source: `VLAN20 net`, Destination: `WAN net` (или `any`, если нет отдельного алиаса WAN-сети) — доступ к WAN по ICMP (п.8.3).
+3. **Pass**, TCP, Source: `VLAN20 net`, Destination: `<подсеть DMZ>`, Destination Port: `443` — доступ к DMZ по 443 (п.8.2).
+
+### На вкладке `VLAN220` (правило 8.1, 8.4, 8.5):
+1. **Pass**, UDP, Source: `VLAN220 net`, Destination: `<IP DNS-сервера>`, Port: `53` — доступ к DNS (п.8.1).
+2. **Pass**, ICMP, Source: `VLAN220 net`, Destination: `<подсеть DMZ>` — доступ к DMZ по ICMP (п.8.4).
+3. **Pass**, TCP, Source: `VLAN220 net`, Destination: `any`, Destination Port: `443` — доступ к любым адресам по HTTPS (п.8.5).
+
+После каждого добавления — **Save**, в конце — **Apply Changes**.
+
+> Порядок правил в pfSense важен: более специфичные правила ставь выше общих, иначе общее правило (например, "ICMP к любому") может перехватить трафик раньше нужного специфичного.
+
+---
+
+## Шаг 11. Финальная проверка всех правил (п.9)
+
+С `Tsymbalov Ubuntu` (VLAN20):
+```bash
+nslookup google.com                      # должно работать (DNS)
+ping -c 3 <IP_DMZ>                        # должно работать (ICMP к DMZ)
+curl -k https://<IP_DMZ>                  # должно работать (443 к DMZ)
+ping -c 3 8.8.8.8                         # должно работать (ICMP к WAN)
+curl -I http://example.com                # НЕ должно работать (нет правила HTTP к WAN)
+```
+
+С `Ubuntu-PC` (VLAN220):
+```bash
+nslookup google.com                       # должно работать (DNS)
+ping -c 3 <IP_DMZ>                        # должно работать (ICMP к DMZ)
+curl -k https://any-host                  # должно работать (HTTPS к любому)
+curl -I http://example.com                # НЕ должно работать (только HTTPS разрешён, не HTTP)
+```
+
+Скриншоты всех проверок — в отчёт.
+
+---
+
+## Шаг 12. Резервное копирование (п.10)
+
+### pfSense
+**Diagnostics → Backup & Restore** → вкладка **Backup** → Backup area: `ALL` → **Download configuration as XML**.
+
+### Mikrotik
+В WinBox: **Files → Backup** (или через терминал):
+```
+/system backup save name=Tsymbalov_backup
+```
+Затем в окне **Files** появится файл `Tsymbalov_backup.backup` → ПКМ → **Download** (сохранит на хост).
+
+---
+
+## Чеклист отчёта (п.7.3 методички)
+
+1. Цель работы, таблица VLSM-расчёта (из раздела выше этого гайда).
+2. Результаты по п.2–10:
+   - Вывод `ip address print` / `interface print` (шаг 3).
+   - WinBox-подключение + статический IP/шлюз/DNS (шаг 5).
+   - Переименованные интерфейсы, VLAN filtering, bridge VLAN (шаг 5, вывод команд).
+   - Конфигурация VLAN и DHCP на pfSense (шаг 6).
+   - Проверка получения адресов по DHCP на обеих ВМ (шаг 7).
+   - Проверки ping/nslookup/curl до и после правил + сканирование между VLAN (шаг 8).
+   - Фрагменты Wireshark для ping/nslookup/curl/сканирования (шаг 9).
+   - Итоговые правила firewall + результаты финальной проверки (шаги 10–11).
+3. Вывод по работе.
+4. Ответы на контрольные вопросы 1–4 (теория из раздела 7.1 методички).
+
+Если на шаге 11 что-то не проходит как ожидается — в первую очередь проверь порядок правил в **Firewall → Rules** (более узкие правила должны стоять выше общих) и то, что алиасы `DMZ`/`WAN net` в pfSense действительно указывают на правильные подсети твоей топологии.
