@@ -1,3 +1,166 @@
+NAT
+NAT Network	LANpfsense_Krivonosov	192.168.10.0/24		192.168.10.252		DHCP 150-160
+NAT Network	DMZpfsense_Krivonosov	192.168.110.0/24
+No DHCP
+неразборчивый режим
+
+
+1. Введи `1` (Assign Interfaces).
+2. На вопрос про VLAN — введи `n`.
+3. Для **WAN** введи имя первого адаптера (обычно `em0` или `vtnet0` — смотри список, который консоль покажет сама).
+4. Для **LAN** — второй адаптер.
+5. Для **OPT1** (будущий DMZ) — третий адаптер.
+6. Подтверди `y`.
+
+1. 2. set interface ip
+2. Выбери интерфейс **LAN** (номер из списка).
+3. IP-адрес: `192.168.10.252`.
+4. Маска (CIDR): `24`.
+5. На вопрос про шлюз для LAN — оставь пустым (Enter), шлюз не нужен для LAN.
+6. На вопрос «Enable DHCP server on LAN?» → `y`.
+7. Диапазон DHCP: начало `192.168.10.150`, конец `192.168.10.160`.
+8. На вопрос про revert to HTTP as webConfigurator protocol → `n` (оставляем HTTPS).
+9. WAN надо его сконфигурировать и там на первый же вопрос ответить чтобы сконфигурировался от дхцп и потом от всего отказаться
+
+Krivonosov Ubuntu_Desktop    https://192.168.10.252		admin  pfsense		LANpfsense_Krivonosov
+Hostname — `krivonosov`, Domain — `bu`, **NTP Server — `time.belgim.by`*Europe/Minsk*, DNS —185.11....
+снять галочки с RFC Block и bogon
+
+
+Это если надо будет повторно потушить те галочки
+**Interfaces → WAN**, внизу секции **Reserved Networks**:
+- Сними галку **Block private networks and loopback addresses**.
+- Сними галку **Block bogon networks**.
+- **Save → Apply Changes**.
+
+
+
+**System → Advanced → Admin Access**:
+**TCP port** (для HTTPS webConfigurator) = `10443`.
+Включи **Enable Secure Shell** → порт **10222**.
+**Save**.
+
+
+
+3. **Firewall → Rules → WAN
+4. Разрешить доступ к GUI/SSH **только** с хостового устройства (через WAN, по NAT-адресу хоста в VirtualBox NAT — обычно `10.0.2.2`) и с LAN-сети:
+   - **Firewall → Rules → WAN → Add**:
+     - Action: **Pass**
+     - Protocol: **TCP**
+     - Source: **Address allias** → `10.0.2.2` 
+     - Destination: **WAN address**, Destination port range: **10443** (повтори отдельным правилом для **10222**)
+     - **Log packets that are handled by this rule** — включить обязательно (галка Log).
+     - **Save → Apply Changes**.
+  
+
+**System → User Manager → Groups → Add**:
+- Name: `monitoring`
+- Scope: Remote
+- В Assigned Privileges поставить такой фильтр **WebCfg - Diagnostics** и потом выделить все из фильтра  и сохранить
+
+
+**System → User Manager → Users → Add** (дважды):
+1. Username `KrivonosovAdmin`, пароль — admin, **Group membership** → добавь в `admins`.
+2. Username `KrivonosovMon`, пароль — mon, **Expiration date** — последний день текущего семестра, **Group membership** → `monitoring`.
+логи Diagnostics states states
+Проверка логов: **Status → System Logs → Auth** (или **Firewall** вкладка, в зависимости от версии) 
+
+
+
+1. **Interfaces → Interface Assignments** — третий физический адаптер уже должен числиться как **OPT1**  
+2. Переименуй интерфейс: **Interfaces → OPT1** (или сразу страница настройки) → **Enable interface** ✓ → **Description**: `DMZ`.
+3. IPv4 Configuration Type: **Static IPv4**.
+4. IPv4 Address: `192.168.110.254/24`.
+5. **DHCP Server** для этого интерфейса — НЕ включать (по заданию DHCP в DMZ отключён).
+6. **Save → Apply Changes**.
+
+
+
+Krivonosov HTTP-server Nginx», Сеть NAT → DMZpfsense_Krivonosov, включи, затем:
+
+
+#!/bin/bash
+# lr5_nginx_dmz.sh — запускать от root на "Krivonosov HTTP-server Nginx"
+set -e
+IF="enp0s3"            # проверь актуальное имя: ip -br link
+STATIC_IP="192.168.110.250/24"
+GATEWAY="192.168.110.254"
+
+mkdir -p /root/netplan-backup
+for f in /etc/netplan/*.yaml; do [ -e "$f" ] && cp "$f" /root/netplan-backup/; done
+
+cat > /etc/netplan/50-cloud-init.yaml <<EOF
+network:
+  version: 2
+  ethernets:
+    $IF:
+      dhcp4: false
+      addresses: [$STATIC_IP]
+      routes:
+        - to: default
+          via: $GATEWAY
+      nameservers:
+        addresses: [8.8.8.8]
+EOF
+chmod 600 /etc/netplan/50-cloud-init.yaml
+netplan generate
+netplan apply
+sleep 1
+ip -br a
+ping -c2 8.8.8.8
+
+
+
+**Firewall → Rules → DMZ → Add**, создавай правила **именно в этом порядке** (сверху вниз — первое совпавшее правило побеждает), последним — Deny all:
+
+| # | Protocol 		| Source 	| Destination	 | Dest. port	 | Action 	|
+|---|---|---|---|---|---|
+| 1 | ICMP (Echo request| DMZ net       | **Single host 8.8.8.8** | — | Pass |
+| 2 | UDP | DMZ net | any | 123 (NTP) | Pass |
+| 3 | UDP/TCP | DMZ net | any | 53 (DNS) | Pass |
+| 4 | TCP | DMZ net | any | 80 (HTTP) | Pass |
+| 5 | TCP | DMZ net | any | 443 (HTTPS) | Pass |
+| 6 | any | DMZ net | any | any | **Block** (можно оставить implicit deny — в pfSense он уже есть по умолчанию в самом низу списка правил интерфейса, явное правило добавлять не обязательно, но для отчёта лучше добавить явно с Log) |
+но тут с правилами суетень надо нормально их настроить мб
+
+
+
+
+
+**Firewall → NAT → Port Forward → Add** (трижды — SSH, HTTPS, и ещё порты 9090/9093/4242 из задания):
+
+| Dest. port (на WAN pfSense) | Redirect target IP | Redirect port |
+|---|---|---|
+| 10222+1 свободный, напр. **2222** | 192.168.110.250 | 22 (SSH) |
+| 443 | 192.168.110.250 | 443 (HTTPS) |
+| 9090 | 192.168.110.250 | 9090 |
+| 9093 | 192.168.110.250 | 9093 |
+| 4242 | 192.168.110.250 | 4242 |
+
+pfSense сам создаёт связанное правило Firewall на WAN при сохранении Port Forward (галка «Add associated filter rule» по умолчанию включена) — не отключай её.
+
+
+
+**Официально (как в задании)**: **Diagnostics → Backup & Restore → Download configuration as XML**.
+
+**Более быстрый вариант через SSH** (эквивалент, не требующий кликов в GUI каждый раз перед рискованным изменением):
+```bash
+scp -P 10222 admin@192.168.10.252:/cf/conf/config.xml ./krivonosov-pfsense-backup-$(date +%F).xml
+```
+Восстановлен
+
+
+
+
+
+
+
+
+
+
+
+
+
 # Лабораторная работа №5: Базовая конфигурация МЭ pfSense (krivonosov)
 
 ## 0. Исходные данные (шифр 005 → первая цифра = 0)
@@ -51,7 +214,7 @@
 6. Подтверди `y`.
 
 **Шаг 2 — IP-адрес на LAN**:
-1. Введи `2` (Set interface(s) IP address).
+1. 2. set interface ip
 2. Выбери интерфейс **LAN** (номер из списка).
 3. IP-адрес: `192.168.10.252`.
 4. Маска (CIDR): `24`.
@@ -59,6 +222,7 @@
 6. На вопрос «Enable DHCP server on LAN?» → `y`.
 7. Диапазон DHCP: начало `192.168.10.150`, конец `192.168.10.160`.
 8. На вопрос про revert to HTTP as webConfigurator protocol → `n` (оставляем HTTPS).
+9. WAN надо его сконфигурировать и там на первый же вопрос ответить чтобы сконфигурировался от дхцп и потом от всего отказаться 
 
 После этого WAN должен был получить адрес автоматически по DHCP (режим NAT на адаптере 1) — это видно прямо в консоли в строке «WAN (wan) -> em0 -> v4: ...».
 
@@ -69,7 +233,7 @@
 1. Запусти **«Krivonosov Ubuntu_Desktop»**, подключи её адаптер к `LANpfsense_Krivonosov`, проверь, что она получила IP по DHCP (из пула `.150–.160`) и шлюз `192.168.10.252`.
 2. В браузере этой ВМ открой `https://192.168.10.252` → подтверди самоподписанный сертификат → логин `admin` / пароль по умолчанию `pfsense`.
 3. Пройди **Setup Wizard**, конкретные поля:
-   - Шаг 2 (General): Hostname — `krivonosov`, Domain — `bu`, **NTP Server — `time.belgim.by`**, DNS — те, что скажет преподаватель.
+   - Шаг 2 (General): Hostname — `krivonosov`, Domain — `bu`, **NTP Server — `time.belgim.by`*Europe/Minsk*, DNS —185.11....
    - Шаг 4 (WAN): оставь DHCP (как уже настроено), сними галки, если появились автоматически, на RFC1918/bogon блокировки — ниже я их всё равно сниму отдельно через Interfaces→WAN.
    - Шаг 5 (LAN): IP уже `192.168.10.252/24` — просто подтверди.
    - Шаг 6: задай новый пароль администратора (не `pfsense`).

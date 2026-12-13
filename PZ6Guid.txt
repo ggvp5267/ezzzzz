@@ -1,3 +1,164 @@
+VBoxManage dhcpserver add --network=MyNat --server-ip=10.0.2.3 --netmask=255.255.255.0 --lower-ip=10.0.2.15 --upper-ip=10.0.2.254 --enable
+
+
+
+1. **System → Package Manager → Available Packages**.
+2. В строке поиска введи `suricata` → нажми **Search**.
+3. Напротив пакета **suricata** нажми **+ Install** → подтверди **Confirm**.
+4. Дождись надписи **Package installed successfully**.
+
+
+Перейди: **Services → Suricata → Global Settings**.
+Отметь галками:
+- ☑ **Install ETOpen Emerging Threats rules**
+- ☑ **Install Snort rules** (понадобится **Snort Rules Filename** и **Snort Oinkmaster Code** — зарегистрируйся на snort.org, получи код в личном кабинете, вставь)
+- ☑ **Install Snort GPLv2 Community rules**
+- ☑ **Install Feodo Tracker Botnet C2 IP rules**
+- ☑ **Install ABUSE.ch SSL Blacklist rules**
+Нажми **Save**.
+josip19691@kosave.com
+есливдпуг рега нужна бдет 
+
+
+Перейди: **Services → Suricata → Pass List** → **Add**.
+
+### Список 1 — `Krivonosov_InsideNet`
+- **Pass List Name**: `Krivonosov_InsideNet`
+- **Description**: `Internal LAN addresses for Krivonosov`
+- В секции **Entries to pass** добавь IP-адрес/подсеть твоей LAN-сети другой чат сказал сюда два внутренних адреса писать и из дмз и лан(например `192.168.1.0/24` — подставь свою фактическую LAN-подсеть pfSense).
+- **Save**.
+
+### Список 2 — `Krivonosov_OutsideNet`
+- **Add** ещё раз.
+- **Pass List Name**: `Krivonosov_OutsideNet`
+- **Description**: `External/WAN addresses for Krivonosov`
+- В **Entries to pass** добавь диапазон/подсеть внешней сети (та, к которой подключён WAN-интерфейс pfSense, например `192.168.0.0/24` — подставь реальную).
+- **Save**.
+
+
+services/suricata/Wan-interface Settings там на эдд нажать надо было
+1. В выпадающем списке **Interface** выбери `WAN`.
+2. **General Settings** и **Logging Settings**, **EVE Output Settings** — оставь значения по умолчанию.
+3. Перейди на вкладку **Alert and Block Settings**:
+   - ☑ **Block Offenders** — включить.
+если все работ то на это пох   - **Block Offenders — Mode**: выбери `Inline Mode` (рекомендуется, если сетевая карта это поддерживает) или `Legacy Mode`, если возникают проблемы.
+   - **IP Pass List**: выбери `Krivonosov_OutsideNet`.
+это по умолчанию бл включено   - Настрой: **Which IP address to Block** → `BOTH` (блокировать и источник, и назначение), ☑ **Kill States**.
+4. Перейди на вкладку **WAN App Parsers / Networks Suricata Should Inspect and Protect**:
+   - **Home Net**: оставь/укажи `Krivonosov_InsideNet` (или подставь список с реальными внутренними диапазонами).
+   - **External Net**: оставь `!$HOME_NET` (означает "всё, кроме Home Net") — так по умолчанию.
+5. Нажми **Save**, затем кнопку **Start** (▶) для запуска Suricata на WAN в списке интерфейсов.
+
+### Настройка LAN
+1. Снова **+ Add**, выбери `LAN`.
+2. Аналогично п.3 выше, но на вкладке **Alert and Block Settings**:
+   - **IP Pass List**: выставь **none** (как указано в методичке для LAN).
+3. На вкладке **Networks Suricata Should Inspect and Protect**:
+   - **Home Net**: `Krivonosov_InsideNet`.
+   - **External Net**: `Krivonosov_InsideNet` (тоже внутренняя сеть — чтобы отслеживать трафик внутри LAN).
+4. **Save** → **Start**.
+
+
+
+Перейди: **System → Advanced → Networking**.
+Отметь галками:
+- ☑ **Disable hardware checksum offload**
+- ☑ **Disable hardware TCP segmentation offload**
+- ☑ **Disable hardware large receive offload**
+
+
+хз мб можн удалить этот шаг
+Перейди: **Services → Suricata → Interface Settings → [WAN] → Categories** (выбор интерфейса — вкладка сверху).
+1. ☑ **Auto-enable rules required for checked flowbits**.
+2. Если используешь предустановленные политики Snort IPS — отметь **Use rules from one of three pre-defined Snort IPS policies**, выбери:
+   - **IPS Policy Selection**: `Balanced` (рекомендуемый базовый уровень).
+   - **IPS Policy Mode**: `Alert` (на этапе тестирования — только предупреждения, не блокировка).
+3. Прокрути вниз до списка категорий правил, найди `emerging-scan.rules` → отметь галку включения.
+4. **Save**.
+Повтори то же самое для интерфейса **LAN** на вкладке **Interface Settings → [LAN] → Categories**.
+
+
+
+
+Перейди: **Services → Suricata → Updates** → кнопка **Update Rules**.
+
+
+
+## Шаг 10. Активация всех правил из `emerging-scan.rules`
+
+Перейди: **Services → Suricata → Interface Settings → [LAN] → Rules**.
+
+1. В выпадающем списке **Rule Category** выбери `emerging-scan.rules`.
+2. Нажми кнопку **Enable All** (включит все правила этой категории).
+3. Проверь столбец **Action** — для правил должно стоять `Alert`. Если нет — выдели нужные и примени действие через выпадающий список внизу таблицы.
+4. **Save**.
+
+Повтори для интерфейса **WAN** (если нужно отслеживать сканирование и снаружи).
+
+Скриншот таблицы правил — в отчёт (аналог рис. 6.11).
+
+---
+
+## Шаг 11. Проверка угроз из внешней сети (WAN)
+
+### GUI-часть
+1. VirtualBox → `Krивonosov Ubuntu` → **Settings → Network → Adapter 1** → Attached to: та же сеть/сетевой режим, к которой подключён WAN pfSense (обычно отдельная внутренняя сеть VirtualBox, эмулирующая "внешний" сегмент).
+2. **Start** ВМ `Krivonosov Ubuntu`.
+3. Назначь ей IP-адрес вручную из диапазона внешней сети (или через DHCP, если на этом сегменте есть сервер — обычно нет, тогда вручную через `ip addr add` или GUI Network Settings Ubuntu).
+
+### Скрипт на `Krivonosov Ubuntu`
+```bash
+cat > scan_wan.sh << 'SCRIPT_EOF'
+#!/usr/bin/env bash
+set -e
+
+PFSENSE_WAN_IP="ПОДСТАВЬ_WAN_IP_PFSENSE"
+
+echo ">>> Установка nmap"
+sudo apt install -y nmap
+
+echo ">>> TCP SYN сканирование pfSense через WAN"
+sudo nmap -sS -p 1-1000 ${PFSENSE_WAN_IP}
+SCRIPT_EOF
+
+chmod +x scan_wan.sh
+./scan_wan.sh
+```
+
+### Проверка (GUI на pfSense)
+1. **Services → Suricata → Alerts** → выбери вкладку интерфейса `WAN` (переключатель сверху).
+2. Должны появиться предупреждения о сканировании (например `ET SCAN Nmap Scripting Engine...` или похожие) — скриншот для отчёта (аналог рис. 6.12).
+
+### Блокировка устройства-сканера
+1. На странице **Alerts** найди строку с предупреждением о сканировании.
+2. В столбце действий нажми на иконку **изменить правило** (карандаш) рядом с конкретным alert → в появившемся окне смени действие с `Alert` на `Drop` → **Save**.
+3. Повтори сканирование с `Krivonosov Ubuntu` (`./scan_wan.sh` ещё раз).
+4. Проверь **Services → Suricata → Alerts** — должно появиться новое предупреждение о блокировке (аналог рис. 6.14).
+5. Проверь **Services → Suricata → Blocked Hosts** — IP-адрес атакующей машины должен появиться в списке заблокированных (аналог рис. 6.15).
+
+Скриншоты всех трёх шагов — в отчёт.
+
+---
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 Has a text layer, 16 pages. Let me extract the full text.
 
 # Гайд по выполнению ПЗ №6 — IDS/IPS Suricata на pfSense
